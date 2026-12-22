@@ -305,13 +305,13 @@ pub fn findMissingSpans(
     if (N == 0 or M == 0 or M >= N) return try allocator.alloc(MissingSpan, 0);
 
     // Semi-global 3-state Gotoh affine-gap DP:
-    //   match = +6, mismatch = -4, internal gap_open = -12, gap_ext = -1
+    //   match = +8, mismatch = -6, internal gap_open = -10, gap_ext = -1
     //   N-term and C-term missing tails in `obs` (gaps in `obs` at j=0 or j=M) are FREE (cost 0),
     //   preventing terminal residues from spuriously jumping into repeated residues in missing tails.
     const rows = N + 1;
     const cols = M + 1;
     const neg_inf: i32 = -1_000_000_000;
-    const gap_open: i32 = -12;
+    const gap_open: i32 = -10;
     const gap_ext: i32 = -1;
 
     const M_dp = try allocator.alloc(i32, rows * cols);
@@ -356,7 +356,7 @@ pub fn findMissingSpans(
 
             const o_raw = obs_names[j - 1];
             const o_norm = templates.lookupSubstitution(o_raw) orelse o_raw;
-            const sc: i32 = if (std.mem.eql(u8, s_norm, o_norm)) 6 else -4;
+            const sc: i32 = if (std.mem.eql(u8, s_norm, o_norm)) 8 else -6;
 
             // E(i, j): gap in obs (missing residue from SEQRES)
             const e_open = M_dp[up] + gap_open;

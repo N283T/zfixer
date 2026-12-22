@@ -18,6 +18,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const zhyd = @import("zhyd");
+const zchem = @import("zchem");
 const templates = @import("templates.zig");
 const geom = @import("geom.zig");
 const seqres = @import("seqres.zig");
@@ -83,6 +84,7 @@ pub const FixReport = struct {
     n_missing_loops_built: u32 = 0,
     n_missing_residues_added: u32 = 0,
     used_zfold_inpaint: bool = false,
+    n_holo_ligands_conditioned: u32 = 0,
     n_missing_heavy_atoms_added: u32 = 0,
     n_oxt_added: u32 = 0,
     n_disulfides: u32 = 0,
@@ -543,6 +545,113 @@ fn hasMovableAtoms(work: []const WorkRes) bool {
     return false;
 }
 
+fn zfoldModelSupportsLigands(model: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(model, "boltz2") or
+        std.ascii.eqlIgnoreCase(model, "protenix2") or
+        std.ascii.eqlIgnoreCase(model, "px2") or
+        std.ascii.eqlIgnoreCase(model, "chai1") or
+        std.ascii.eqlIgnoreCase(model, "bioemu2");
+}
+
+fn atomTypeElemSym(t: zhyd.element.AtomType, atom_name: []const u8) []const u8 {
+    return switch (t) {
+        .C, .Car, .C_eq_O => "C",
+        .N, .Nacc => "N",
+        .O => "O",
+        .S => "S",
+        .P => "P",
+        .F => "F",
+        .Cl => "CL",
+        .Br => "BR",
+        .I => "I",
+        .Se => "SE",
+        .Mg => "MG",
+        .Zn => "ZN",
+        .Ca => "CA",
+        .Fe => "FE",
+        else => if (atom_name.len > 0) atom_name[0..1] else "C",
+    };
+}
+
+/// Write a self-contained CCD `.cif` file from a retained HETATM ligand's 3D heavy atoms
+/// (perceiving covalent bonds from `zchem` covalent radii) so `zfold --inpaint --ccd` can
+/// perform Holo (ligand-aware) loop completion without external CCD dictionaries!
+fn writeTempLigandCcd(io: std.Io, path: []const u8, wr: *const WorkRes) !void {
+    const file = try std.Io.Dir.cwd().createFile(io, path, .{});
+    defer file.close(io);
+    var buf: [32 * 1024]u8 = undefined;
+    var fw = file.writerStreaming(io, &buf);
+    const w = &fw.interface;
+    const comp = wr.compSlice();
+    try w.print(
+        \\data_{s}
+        \\_chem_comp.id {s}
+        \\_chem_comp.type NON-POLYMER
+        \\#
+        \\loop_
+        \\_chem_comp_atom.comp_id
+        \\_chem_comp_atom.atom_id
+        \\_chem_comp_atom.type_symbol
+        \\_chem_comp_atom.charge
+        \\_chem_comp_atom.model_Cartn_x
+        \\_chem_comp_atom.model_Cartn_y
+        \\_chem_comp_atom.model_Cartn_z
+        \\
+    , .{ comp, comp });
+
+    var heavy_idx_buf: [256]usize = undefined;
+    var n_heavy: usize = 0;
+    for (wr.atoms.items, 0..) |a, ai| {
+        if (a.is_hydrogen or n_heavy >= heavy_idx_buf.len) continue;
+        heavy_idx_buf[n_heavy] = ai;
+        n_heavy += 1;
+        const an = a.nameSlice();
+        const sym = atomTypeElemSym(a.element_type, an);
+        if (std.mem.indexOfScalar(u8, an, '\'') != null) {
+            try w.print("{s} \"{s}\" {s} 0 {d:.3} {d:.3} {d:.3}\n", .{ comp, an, sym, a.pos.x, a.pos.y, a.pos.z });
+        } else {
+            try w.print("{s} {s} {s} 0 {d:.3} {d:.3} {d:.3}\n", .{ comp, an, sym, a.pos.x, a.pos.y, a.pos.z });
+        }
+    }
+    try w.writeAll("#\n");
+
+    // Perceive covalent bonds via zchem covalent radii (d <= 1.25 * (rcov_i + rcov_j))
+    var wrote_bond_hdr = false;
+    for (0..n_heavy) |i| {
+        const ai = wr.atoms.items[heavy_idx_buf[i]];
+        const zi = posebusters.atomTypeToAtomicNum(ai.element_type);
+        const ri: f64 = if (zi > 0 and zi <= zchem.element.max_atomic_num) @as(f64, zchem.element.get(zi).rcov) else 0.77;
+        for (i + 1..n_heavy) |j| {
+            const aj = wr.atoms.items[heavy_idx_buf[j]];
+            const zj = posebusters.atomTypeToAtomicNum(aj.element_type);
+            const rj: f64 = if (zj > 0 and zj <= zchem.element.max_atomic_num) @as(f64, zchem.element.get(zj).rcov) else 0.77;
+            const d = geom.dist(.{ ai.pos.x, ai.pos.y, ai.pos.z }, .{ aj.pos.x, aj.pos.y, aj.pos.z });
+            if (d >= 0.4 and d <= 1.25 * (ri + rj)) {
+                if (!wrote_bond_hdr) {
+                    try w.writeAll(
+                        \\loop_
+                        \\_chem_comp_bond.comp_id
+                        \\_chem_comp_bond.atom_id_1
+                        \\_chem_comp_bond.atom_id_2
+                        \\_chem_comp_bond.value_order
+                        \\
+                    );
+                    wrote_bond_hdr = true;
+                }
+                const n1 = ai.nameSlice();
+                const n2 = aj.nameSlice();
+                if (std.mem.indexOfScalar(u8, n1, '\'') != null or std.mem.indexOfScalar(u8, n2, '\'') != null) {
+                    try w.print("{s} \"{s}\" \"{s}\" SING\n", .{ comp, n1, n2 });
+                } else {
+                    try w.print("{s} {s} {s} SING\n", .{ comp, n1, n2 });
+                }
+            }
+        }
+    }
+    if (wrote_bond_hdr) try w.writeAll("#\n");
+    try w.flush();
+}
+
 var inpaint_tmp_counter = std.atomic.Value(u64).init(1);
 
 fn resolveZfoldBinary(io: std.Io, override: ?[]const u8) []const u8 {
@@ -733,6 +842,55 @@ fn inpaintLoopsWithZfold(
         std.Io.Dir.cwd().deleteFile(io, tmp_out) catch {};
     }
 
+    // Holo ligand conditioning: when running a ligand-capable zfold model, export up to 4 retained
+    // non-water/non-buffer HETATM ligands (>= 4 heavy atoms) into both `tmpl_work` (pinned at crystal
+    // pocket coords) and temp CCD `.cif` files passed via `--ccd`, preventing loop-ligand clashes!
+    var holo_ccd_paths: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (holo_ccd_paths.items) |hp| {
+            std.Io.Dir.cwd().deleteFile(io, hp) catch {};
+            allocator.free(hp);
+        }
+        holo_ccd_paths.deinit(allocator);
+    }
+    if (zfoldModelSupportsLigands(cfg.zfold_model)) {
+        for (work.items) |*wr| {
+            if (holo_ccd_paths.items.len >= 4) break;
+            const comp = wr.compSlice();
+            if (templates.lookupTemplate(comp) != null) continue;
+            if (templates.isBufferOrSolvent(comp)) continue;
+            var n_hvy: usize = 0;
+            for (wr.atoms.items) |a| {
+                if (!a.is_hydrogen) n_hvy += 1;
+            }
+            if (n_hvy < 4 or n_hvy > 200) continue;
+
+            const lig_idx = holo_ccd_paths.items.len;
+            const lig_path = try std.fmt.allocPrint(allocator, "/tmp/zfixer_inpaint_{d}_lig_{d}.cif", .{ seq_id_tmp, lig_idx });
+            errdefer allocator.free(lig_path);
+            writeTempLigandCcd(io, lig_path, wr) catch {
+                allocator.free(lig_path);
+                continue;
+            };
+            try holo_ccd_paths.append(allocator, lig_path);
+
+            const lig_cid_ch: [1]u8 = .{@as(u8, 'A') + @as(u8, @intCast((plans.items.len + lig_idx) % 26))};
+            var lcopy = WorkRes{
+                .seq_id = 1,
+                .entity_type = .non_polymer,
+            };
+            lcopy.setComp(comp);
+            lcopy.setChain(&lig_cid_ch);
+            for (wr.atoms.items) |a| {
+                if (!a.is_hydrogen) {
+                    try lcopy.atoms.append(allocator, a);
+                    try lcopy.is_new.append(allocator, false);
+                }
+            }
+            try tmpl_work.append(allocator, lcopy);
+        }
+    }
+
     {
         var tmpl_mdl = try buildZhydModel(allocator, tmpl_work.items);
         defer tmpl_mdl.deinit();
@@ -755,6 +913,9 @@ fn inpaintLoopsWithZfold(
         "-o",
         tmp_out,
     });
+    for (holo_ccd_paths.items) |hp| {
+        try argv.appendSlice(allocator, &.{ "--ccd", hp });
+    }
     var steps_buf: [16]u8 = undefined;
     if (cfg.zfold_steps) |st| {
         const s_str = try std.fmt.bufPrint(&steps_buf, "{d}", .{st});
@@ -765,10 +926,17 @@ fn inpaintLoopsWithZfold(
     }
 
     if (!cfg.quiet) {
-        std.debug.print("  [zfold-inpaint] Invoking {s} (--model {s} --quant {s}) for neural loop completion...\n", .{
-            zfold_exe, cfg.zfold_model, cfg.zfold_quant,
-        });
+        if (holo_ccd_paths.items.len > 0) {
+            std.debug.print("  [zfold-inpaint] Invoking {s} (--model {s} --quant {s}, holo={d} ligand(s)) for neural loop completion...\n", .{
+                zfold_exe, cfg.zfold_model, cfg.zfold_quant, holo_ccd_paths.items.len,
+            });
+        } else {
+            std.debug.print("  [zfold-inpaint] Invoking {s} (--model {s} --quant {s}) for neural loop completion...\n", .{
+                zfold_exe, cfg.zfold_model, cfg.zfold_quant,
+            });
+        }
     }
+    report.n_holo_ligands_conditioned = @intCast(holo_ccd_paths.items.len);
 
     const proc = try std.process.run(allocator, io, .{ .argv = argv.items });
     defer allocator.free(proc.stdout);
@@ -992,22 +1160,33 @@ fn buildMissingLoops(
             const prev_res = &work.items[prev_wi];
             const next_res = &work.items[next_wi];
 
-            const c_idx = prev_res.findAtom("C") orelse prev_res.findAtom("CA") orelse continue;
-            const n_idx = next_res.findAtom("N") orelse next_res.findAtom("CA") orelse continue;
+            const prev_tmpl = templates.lookupTemplate(prev_res.compSlice()) orelse continue;
+            const is_nuc_chain = prev_tmpl.is_nucleic;
+
+            const a_start_idx = if (is_nuc_chain)
+                prev_res.findAtom("O3'") orelse prev_res.findAtom("C3'") orelse prev_res.findAtom("C4'") orelse continue
+            else
+                prev_res.findAtom("C") orelse prev_res.findAtom("CA") orelse continue;
+            const a_end_idx = if (is_nuc_chain)
+                next_res.findAtom("P") orelse next_res.findAtom("C5'") orelse next_res.findAtom("C4'") orelse continue
+            else
+                next_res.findAtom("N") orelse next_res.findAtom("CA") orelse continue;
+
             const p_start = geom.Vec3{
-                prev_res.atoms.items[c_idx].pos.x,
-                prev_res.atoms.items[c_idx].pos.y,
-                prev_res.atoms.items[c_idx].pos.z,
+                prev_res.atoms.items[a_start_idx].pos.x,
+                prev_res.atoms.items[a_start_idx].pos.y,
+                prev_res.atoms.items[a_start_idx].pos.z,
             };
             const p_end = geom.Vec3{
-                next_res.atoms.items[n_idx].pos.x,
-                next_res.atoms.items[n_idx].pos.y,
-                next_res.atoms.items[n_idx].pos.z,
+                next_res.atoms.items[a_end_idx].pos.x,
+                next_res.atoms.items[a_end_idx].pos.y,
+                next_res.atoms.items[a_end_idx].pos.z,
             };
             const mid = geom.scale(geom.add(p_start, p_end), 0.5);
             const arch_dir = geom.findUnoccupiedDirection(mid, all_pts.items);
             const chord = geom.dist(p_start, p_end);
-            const target_arc = @as(f64, @floatFromInt(loop_len + 1)) * 3.8;
+            const step_spacing: f64 = if (is_nuc_chain) 5.9 else 3.8;
+            const target_arc = @as(f64, @floatFromInt(loop_len + 1)) * step_spacing;
             const arch_h = @sqrt(@max(0.0, (target_arc * target_arc - chord * chord))) * 0.35;
 
             const base_seq = prev_res.seq_id + 1;
@@ -1017,7 +1196,6 @@ fn buildMissingLoops(
                 const raw_name = cseq.resSlice(sq_i);
                 const resolved = templates.lookupSubstitution(raw_name) orelse raw_name;
                 const tmpl = templates.lookupTemplate(resolved) orelse continue;
-                if (!tmpl.is_protein) continue;
 
                 const frac = @as(f64, @floatFromInt(k + 1)) / @as(f64, @floatFromInt(loop_len + 1));
                 const frac_prev = @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(loop_len + 1));
@@ -1031,15 +1209,12 @@ fn buildMissingLoops(
                     }
                 }.at;
 
-                const ca_pos = evalArc(p_start, p_end, arch_dir, arch_h, frac);
+                const center_pos = evalArc(p_start, p_end, arch_dir, arch_h, frac);
                 const p_prev = evalArc(p_start, p_end, arch_dir, arch_h, frac_prev);
                 const p_next = evalArc(p_start, p_end, arch_dir, arch_h, frac_next);
 
                 const tang = geom.unit(geom.sub(p_next, p_prev));
                 const perp = geom.unit(geom.cross(tang, if (@abs(geom.dot(tang, arch_dir)) < 0.9) arch_dir else geom.Vec3{ 0, 0, 1 }));
-                const n_pos = geom.add(ca_pos, geom.scale(tang, -1.25));
-                const c_pos = geom.add(ca_pos, geom.scale(tang, 1.25));
-                const o_pos = geom.add(c_pos, geom.scale(perp, if (k % 2 == 0) 1.23 else -1.23));
 
                 var new_res = WorkRes{
                     .seq_id = base_seq + @as(i32, @intCast(k)),
@@ -1048,10 +1223,22 @@ fn buildMissingLoops(
                 new_res.setComp(tmpl.comp_id);
                 new_res.setChain(cid);
 
-                // Fit full residue template onto (N, CA, C, O)
-                const src_bb = [4]geom.Vec3{ tmpl.atoms[0].pos, tmpl.atoms[1].pos, tmpl.atoms[2].pos, tmpl.atoms[3].pos };
-                const dst_bb = [4]geom.Vec3{ n_pos, ca_pos, c_pos, o_pos };
-                const rt = geom.kabschRt(&src_bb, &dst_bb);
+                const rt: geom.RigidTransform = if (tmpl.is_protein) blk: {
+                    const n_pos = geom.add(center_pos, geom.scale(tang, -1.25));
+                    const c_pos = geom.add(center_pos, geom.scale(tang, 1.25));
+                    const o_pos = geom.add(c_pos, geom.scale(perp, if (k % 2 == 0) 1.23 else -1.23));
+                    const src_bb = [4]geom.Vec3{ tmpl.atoms[0].pos, tmpl.atoms[1].pos, tmpl.atoms[2].pos, tmpl.atoms[3].pos };
+                    const dst_bb = [4]geom.Vec3{ n_pos, center_pos, c_pos, o_pos };
+                    break :blk geom.kabschRt(&src_bb, &dst_bb);
+                } else blk: {
+                    // Nucleic acid backbone fit: P (idx 0) -> C4' (idx 5) -> O3' (idx 8)
+                    const p_t = geom.add(center_pos, geom.scale(tang, -2.6));
+                    const c4_t = center_pos;
+                    const o3_t = geom.add(center_pos, geom.scale(tang, 2.2));
+                    const src_na = [3]geom.Vec3{ tmpl.atoms[0].pos, tmpl.atoms[5].pos, tmpl.atoms[8].pos };
+                    const dst_na = [3]geom.Vec3{ p_t, c4_t, o3_t };
+                    break :blk geom.kabschRt(&src_na, &dst_na);
+                };
 
                 for (tmpl.atoms) |ta| {
                     const pos = rt.apply(ta.pos);
@@ -1319,6 +1506,16 @@ fn relaxWorkModel(allocator: Allocator, work: []WorkRes) !void {
                     }
                 }
             }
+            // Inter-nucleotide phosphodiester O3'(i)-P(i+1) restraint
+            const o3_i = wr.findAtom("O3'");
+            const p_j = work[ri + 1].findAtom("P");
+            if (o3_i != null and p_j != null) {
+                const gi = off + o3_i.?;
+                const gj = res_offsets[ri + 1] + p_j.?;
+                if (movable[gi] or movable[gj]) {
+                    try bonds.append(allocator, .{ .i = gi, .j = gj, .d0 = 1.607, .k = 220.0 });
+                }
+            }
         }
     }
 
@@ -1457,4 +1654,36 @@ test "fixBuffer repairs MSE, missing sidechain atoms, missing OXT, altlocs, miss
     try std.testing.expectEqualStrings("GLY", res.model.residues.items[2].compIdSlice());
     try std.testing.expect(res.model.findAtomInResidue(res.model.residues.items[3], "NZ") != null);
     try std.testing.expect(res.model.findAtomInResidue(res.model.residues.items[4], "OXT") != null);
+}
+
+test "fixBuffer rebuilds missing internal DNA nucleotide loop with valid phosphodiester bond" {
+    const allocator = std.testing.allocator;
+    const dna_pdb =
+        \\SEQRES   1 A    3   DA  DG  DC
+        \\ATOM      1  O5'  DA A   1       0.000   0.000   0.000  1.00 10.00           O
+        \\ATOM      2  C5'  DA A   1       1.400   0.000   0.000  1.00 10.00           C
+        \\ATOM      3  C4'  DA A   1       2.000   1.400   0.000  1.00 10.00           C
+        \\ATOM      4  C3'  DA A   1       3.500   1.400   0.000  1.00 10.00           C
+        \\ATOM      5  O3'  DA A   1       4.200   2.600   0.000  1.00 10.00           O
+        \\ATOM      6  P    DC A   3      12.000   2.600   0.000  1.00 10.00           P
+        \\ATOM      7  O5'  DC A   3      13.400   2.600   0.000  1.00 10.00           O
+        \\ATOM      8  C5'  DC A   3      14.000   4.000   0.000  1.00 10.00           C
+        \\ATOM      9  C4'  DC A   3      15.500   4.000   0.000  1.00 10.00           C
+        \\ATOM     10  C3'  DC A   3      16.200   5.200   0.000  1.00 10.00           C
+        \\ATOM     11  O3'  DC A   3      17.600   5.200   0.000  1.00 10.00           O
+        \\END
+        \\
+    ;
+    var res = try fixBuffer(allocator, dna_pdb, true, .{
+        .add_hydrogens = false,
+    });
+    defer res.model.deinit();
+    defer res.report.deinit();
+
+    try std.testing.expectEqual(@as(u32, 1), res.report.n_missing_loops_built);
+    try std.testing.expectEqual(@as(u32, 1), res.report.n_missing_residues_added);
+    try std.testing.expectEqual(@as(u32, 3), res.report.n_final_residues);
+    try std.testing.expectEqualStrings("DG", res.model.residues.items[1].compIdSlice());
+    try std.testing.expect(res.model.findAtomInResidue(res.model.residues.items[1], "P") != null);
+    try std.testing.expect(res.model.findAtomInResidue(res.model.residues.items[1], "O3'") != null);
 }

@@ -50,7 +50,7 @@ fn elementSymbol(t: zhyd.element.AtomType, atom_name: []const u8) []const u8 {
     };
 }
 
-/// Write repaired `mdl` to PDB or mmCIF based on output file extension (`.pdb` vs `.cif`).
+/// Write repaired `mdl` to PDB, GROMACS `.gro`, or mmCIF based on output file extension.
 pub fn writeStructure(
     io: std.Io,
     path: []const u8,
@@ -65,6 +65,8 @@ pub fn writeStructure(
     const w = &fw.interface;
     if (std.ascii.endsWithIgnoreCase(path, ".pdb")) {
         try writePdb(w, mdl, disulfides, box);
+    } else if (std.ascii.endsWithIgnoreCase(path, ".gro")) {
+        try writeGro(w, mdl, box);
     } else {
         try writeCif(w, mdl, disulfides, box);
     }
@@ -299,4 +301,88 @@ fn writePdbAtom(
         a.b_factor,
         elem,
     });
+}
+
+/// Write GROMACS `.gro` coordinate file (coordinates & box vectors in nanometers: Å × 0.1).
+pub fn writeGro(w: anytype, mdl: *const zhyd.model.Model, box: solvent.BoxDimensions) !void {
+    try w.writeAll("Repaired by zfixer (Pure-Zig PDBFixer + zhyd)\n");
+    try w.print("{d: >5}\n", .{mdl.atoms.items.len});
+
+    var serial: usize = 1;
+    var bmin = [3]f64{ std.math.inf(f64), std.math.inf(f64), std.math.inf(f64) };
+    var bmax = [3]f64{ -std.math.inf(f64), -std.math.inf(f64), -std.math.inf(f64) };
+
+    const writeGroAtom = struct {
+        fn emit(out_w: anytype, res_num: usize, comp: []const u8, a: *const zhyd.model.Atom, atom_num: usize, mn: *[3]f64, mx: *[3]f64) !void {
+            const x_nm: f64 = @as(f64, a.pos.x) * 0.1;
+            const y_nm: f64 = @as(f64, a.pos.y) * 0.1;
+            const z_nm: f64 = @as(f64, a.pos.z) * 0.1;
+            mn[0] = @min(mn[0], x_nm);
+            mn[1] = @min(mn[1], y_nm);
+            mn[2] = @min(mn[2], z_nm);
+            mx[0] = @max(mx[0], x_nm);
+            mx[1] = @max(mx[1], y_nm);
+            mx[2] = @max(mx[2], z_nm);
+
+            const rname: []const u8 = if (std.mem.eql(u8, comp, "HOH")) "SOL" else comp;
+            const rn = rname[0..@min(rname.len, 5)];
+            const an = a.nameSlice();
+            const an_tr = an[0..@min(an.len, 5)];
+            try out_w.print("{d: >5}{s: <5}{s: >5}{d: >5}{d: >8.3}{d: >8.3}{d: >8.3}\n", .{
+                res_num % 100000,
+                rn,
+                an_tr,
+                atom_num % 100000,
+                x_nm,
+                y_nm,
+                z_nm,
+            });
+        }
+    }.emit;
+
+    for (mdl.residues.items, 0..) |res, ri| {
+        const comp = res.compIdSlice();
+        const rnum: usize = if (res.auth_seq_id >= 0) @intCast(res.auth_seq_id) else ri + 1;
+        for (mdl.residueAtoms(res)) |a| {
+            try writeGroAtom(w, rnum, comp, &a, serial, &bmin, &bmax);
+            serial += 1;
+        }
+        if (mdl.original_atom_count < mdl.atoms.items.len and !(res.entity_type == .water and res.atom_end - res.atom_start >= 3)) {
+            for (mdl.atoms.items[mdl.original_atom_count..]) |a| {
+                if (a.residue_idx == ri) {
+                    try writeGroAtom(w, rnum, comp, &a, serial, &bmin, &bmax);
+                    serial += 1;
+                }
+            }
+        }
+    }
+
+    const bx: f64 = if (box.valid) box.lx * 0.1 else if (mdl.atoms.items.len > 0) @max(bmax[0] - bmin[0] + 1.0, 1.0) else 1.0;
+    const by: f64 = if (box.valid) box.ly * 0.1 else if (mdl.atoms.items.len > 0) @max(bmax[1] - bmin[1] + 1.0, 1.0) else 1.0;
+    const bz: f64 = if (box.valid) box.lz * 0.1 else if (mdl.atoms.items.len > 0) @max(bmax[2] - bmin[2] + 1.0, 1.0) else 1.0;
+    try w.print("{d: >10.5}{d: >10.5}{d: >10.5}\n", .{ bx, by, bz });
+}
+
+test "writeGro converts coordinates and box vectors from Angstroms to nanometers" {
+    const allocator = std.testing.allocator;
+    var mdl = zhyd.model.Model.init(allocator);
+    defer mdl.deinit();
+    var ch = zhyd.model.Chain{ .residue_start = 0, .residue_end = 1 };
+    ch.setLabelAsymId("A");
+    ch.setAuthAsymId("A");
+    try mdl.chains.append(allocator, ch);
+    var a = zhyd.model.Atom{ .pos = .{ .x = 12.5, .y = 25.0, .z = 37.5 }, .element_type = .C, .residue_idx = 0 };
+    a.setName("CA");
+    try mdl.atoms.append(allocator, a);
+    var res = zhyd.model.Residue{ .chain_idx = 0, .seq_id = 1, .auth_seq_id = 1, .atom_start = 0, .atom_end = 1, .entity_type = .polymer };
+    res.setCompId("ALA");
+    try mdl.residues.append(allocator, res);
+    mdl.original_atom_count = 1;
+
+    var buf: std.Io.Writer.Allocating = .init(allocator);
+    defer buf.deinit();
+    try writeGro(&buf.writer, &mdl, .{ .lx = 50.0, .ly = 60.0, .lz = 70.0, .valid = true });
+    const out = buf.written();
+    try std.testing.expect(std.mem.indexOf(u8, out, "   1.250   2.500   3.750") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "   5.00000   6.00000   7.00000") != null);
 }

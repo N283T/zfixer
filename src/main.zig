@@ -11,10 +11,10 @@ const usage_text =
     \\  zfixer --batch <dir|list.txt|list.csv> --out-dir <out_dir> [OPTIONS]
     \\
     \\OPTIONS:
-    \\  -o, --out PATH              Output repaired structure (.cif or .pdb, default: fixed.cif)
+    \\  -o, --out PATH              Output repaired structure (.cif, .pdb, or GROMACS .gro; default: fixed.cif)
     \\      --batch PATH            Batch input (directory, .txt/.csv/.tsv manifest, or file; repeatable)
     \\      --out-dir DIR           Output directory for batch mode (default: fixed_out)
-    \\      --out-format FMT        Output format for batch mode: cif (default) or pdb
+    \\      --out-format FMT        Output format for batch mode: cif (default), pdb, or gro
     \\      --no-write              Batch audit/validate-only mode (do not write repaired structures)
     \\  -r, --recursive             Recursively scan subdirectories in batch mode
     \\  -j, --threads N             Worker threads for batch mode (default: auto CPU count; 1 for zfold)
@@ -125,7 +125,9 @@ pub fn main(init: std.process.Init) !void {
                 out_format = .cif;
             } else if (std.ascii.eqlIgnoreCase(v, "pdb")) {
                 out_format = .pdb;
-            } else fail("invalid --out-format '{s}' (want cif or pdb)", .{v});
+            } else if (std.ascii.eqlIgnoreCase(v, "gro")) {
+                out_format = .gro;
+            } else fail("invalid --out-format '{s}' (want cif, pdb, or gro)", .{v});
         } else if (std.mem.eql(u8, a, "--no-write") or std.mem.eql(u8, a, "--validate-only")) {
             write_outputs = false;
         } else if (std.mem.eql(u8, a, "-r") or std.mem.eql(u8, a, "--recursive")) {
@@ -411,7 +413,7 @@ pub fn main(init: std.process.Init) !void {
         const jw = &jfw.interface;
         const r = res.report;
         try jw.print(
-            "{{\n  \"version\": \"{s}\",\n  \"input\": \"{s}\",\n  \"output\": \"{s}\",\n  \"elapsed_ms\": {d:.2},\n  \"altlocs_removed\": {d},\n  \"nonstandard_replaced\": {d},\n  \"heterogens_removed\": {d},\n  \"mutations_applied\": {d},\n  \"missing_loops_built\": {d},\n  \"missing_residues_added\": {d},\n  \"used_zfold_inpaint\": {any},\n  \"missing_heavy_atoms_added\": {d},\n  \"oxt_added\": {d},\n  \"disulfides\": {d},\n  \"hydrogens_added\": {d},\n  \"movers_optimized\": {d},\n  \"solvent_waters_added\": {d},\n  \"solvent_pos_ions\": {d},\n  \"solvent_neg_ions\": {d},\n  \"solvent_solute_charge\": {d},\n  \"solvent_box\": [{d:.3}, {d:.3}, {d:.3}],\n  \"final_chains\": {d},\n  \"final_residues\": {d},\n  \"final_atoms\": {d}\n}}\n",
+            "{{\n  \"version\": \"{s}\",\n  \"input\": \"{s}\",\n  \"output\": \"{s}\",\n  \"elapsed_ms\": {d:.2},\n  \"altlocs_removed\": {d},\n  \"nonstandard_replaced\": {d},\n  \"heterogens_removed\": {d},\n  \"mutations_applied\": {d},\n  \"missing_loops_built\": {d},\n  \"missing_residues_added\": {d},\n  \"used_zfold_inpaint\": {any},\n  \"holo_ligands_conditioned\": {d},\n  \"missing_heavy_atoms_added\": {d},\n  \"oxt_added\": {d},\n  \"disulfides\": {d},\n  \"hydrogens_added\": {d},\n  \"movers_optimized\": {d},\n  \"solvent_waters_added\": {d},\n  \"solvent_pos_ions\": {d},\n  \"solvent_neg_ions\": {d},\n  \"solvent_solute_charge\": {d},\n  \"solvent_box\": [{d:.3}, {d:.3}, {d:.3}],\n  \"final_chains\": {d},\n  \"final_residues\": {d},\n  \"final_atoms\": {d},\n  \"pose_reports\": [",
             .{
                 build_options.version,
                 in_path,
@@ -424,6 +426,7 @@ pub fn main(init: std.process.Init) !void {
                 r.n_missing_loops_built,
                 r.n_missing_residues_added,
                 r.used_zfold_inpaint,
+                r.n_holo_ligands_conditioned,
                 r.n_missing_heavy_atoms_added,
                 r.n_oxt_added,
                 r.n_disulfides,
@@ -441,6 +444,33 @@ pub fn main(init: std.process.Init) !void {
                 r.n_final_atoms,
             },
         );
+        if (r.pose_reports.len > 0) {
+            try jw.writeAll("\n");
+            for (r.pose_reports, 0..) |pr, idx| {
+                const comma: []const u8 = if (idx + 1 < r.pose_reports.len) "," else "";
+                try jw.print(
+                    "    {{\"comp_id\": \"{s}\", \"chain\": \"{s}\", \"seq_id\": {d}, \"pb_valid\": {any}, \"passed\": {d}, \"total\": {d}, \"n_heavy_atoms\": {d}, \"n_bonds\": {d}, \"min_protein_dist\": {d:.3}, \"n_protein_clashes\": {d}, \"volume_overlap\": {d:.5}, \"max_ring_dev\": {d:.4}}}{s}\n",
+                    .{
+                        pr.compSlice(),
+                        pr.chainSlice(),
+                        pr.seq_id,
+                        pr.isPbValid(),
+                        pr.passedCount(),
+                        zfixer.posebusters.PoseReport.total_checks,
+                        pr.n_heavy_atoms,
+                        pr.n_bonds,
+                        pr.min_protein_dist,
+                        pr.n_protein_clashes,
+                        pr.volume_overlap,
+                        pr.max_ring_dev,
+                        comma,
+                    },
+                );
+            }
+            try jw.writeAll("  ]\n}\n");
+        } else {
+            try jw.writeAll("]\n}\n");
+        }
         try jw.flush();
     }
 }

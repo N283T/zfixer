@@ -13,11 +13,13 @@ const writer = @import("writer.zig");
 pub const OutFormat = enum {
     cif,
     pdb,
+    gro,
 
     pub fn ext(self: OutFormat) []const u8 {
         return switch (self) {
             .cif => "cif",
             .pdb => "pdb",
+            .gro => "gro",
         };
     }
 };
