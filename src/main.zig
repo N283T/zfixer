@@ -1,0 +1,245 @@
+const std = @import("std");
+const build_options = @import("build_options");
+const zfixer = @import("zfixer");
+const zhyd = @import("zhyd");
+
+const usage_text =
+    \\zfixer {s} — Pure-Zig PDBFixer powered by zhyd + zchem (zero Python / OpenMM / RDKit)
+    \\
+    \\USAGE:
+    \\  zfixer <input.pdb|input.cif|input.pdb.gz|input.cif.gz> -o <output.pdb|output.cif> [OPTIONS]
+    \\
+    \\OPTIONS:
+    \\  -o, --out PATH              Output repaired structure (.cif or .pdb, default: fixed.cif)
+    \\      --model N               Model number to extract from multi-model files (default: 1)
+    \\      --keep-chains A,B       Keep only the specified comma-separated chain IDs
+    \\      --remove-chains C,D     Remove the specified comma-separated chain IDs
+    \\      --keep-heterogens MODE  Heterogen policy: all (default), water, ligands, or none
+    \\      --no-replace-nonstd     Skip replacing nonstandard residues (MSE->MET, SEP->SER, etc.)
+    \\      --mutate SPEC           Point mutation `CHAIN:RESNUM:NEW3` (e.g. A:42:VAL, repeatable)
+    \\      --no-missing-residues   Skip rebuilding missing loops from SEQRES / _entity_poly_seq
+    \\      --include-terminal-loops Also build missing N/C-terminal tails (default: internal loops only)
+    \\      --max-loop-len N        Maximum missing loop length to build geometrically (default: 30)
+    \\      --no-missing-atoms      Skip rebuilding missing heavy atoms & terminal OXT
+    \\      --no-oxt                Skip adding missing C-terminal OXT atoms
+    \\      --no-hydrogens          Skip adding hydrogens via zhyd
+    \\      --ph FLOAT              Target pH for pKa-driven protonation states (default: 7.0)
+    \\      --no-pka                Use static canonical protonation states instead of pKa prediction
+    \\      --no-opt                Skip zhyd H-bond rotator / Asn-Gln-His flip optimization
+    \\      --no-flip               Skip Asn/Gln/His 180-deg flip optimization (keep OH/SH/NH3+ opt)
+    \\      --water-h               Also place hydrogens on retained water molecules
+    \\      --validate-poses        Run pure-Zig PoseBusters validation on retained HETATM ligands
+    \\      --json PATH             Write detailed repair & validation summary as JSON
+    \\  -q, --quiet                 Suppress progress output
+    \\  -h, --help                  Show help
+    \\  -V, --version               Show version
+    \\
+;
+
+fn fail(comptime fmt: []const u8, args: anytype) noreturn {
+    std.debug.print("Error: " ++ fmt ++ "\n", args);
+    std.process.exit(2);
+}
+
+fn elapsedMs(t0: std.Io.Timestamp, t1: std.Io.Timestamp) f64 {
+    return @as(f64, @floatFromInt(t0.durationTo(t1).nanoseconds)) / 1e6;
+}
+
+pub fn main(init: std.process.Init) !void {
+    const arena = init.arena.allocator();
+    const gpa = init.gpa;
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(arena);
+    if (args.len < 2) {
+        std.debug.print(usage_text, .{build_options.version});
+        return;
+    }
+
+    var input_path: ?[]const u8 = null;
+    var out_path: []const u8 = "fixed.cif";
+    var json_path: ?[]const u8 = null;
+    var cfg = zfixer.fixer.FixConfig{};
+    var keep_chains_list: std.ArrayListUnmanaged([]const u8) = .empty;
+    var remove_chains_list: std.ArrayListUnmanaged([]const u8) = .empty;
+    var mut_list: std.ArrayListUnmanaged(zfixer.fixer.MutationSpec) = .empty;
+
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        const nextVal = struct {
+            fn get(list: []const []const u8, idx: *usize, flag: []const u8) []const u8 {
+                idx.* += 1;
+                if (idx.* >= list.len) fail("{s} requires a value", .{flag});
+                return list[idx.*];
+            }
+        }.get;
+
+        if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+            std.debug.print(usage_text, .{build_options.version});
+            return;
+        } else if (std.mem.eql(u8, a, "-V") or std.mem.eql(u8, a, "--version")) {
+            std.debug.print("zfixer {s} (propka={any})\n", .{ build_options.version, build_options.propka });
+            return;
+        } else if (std.mem.eql(u8, a, "-o") or std.mem.eql(u8, a, "--out")) {
+            out_path = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--model")) {
+            const v = nextVal(args, &i, a);
+            cfg.model_num = std.fmt.parseInt(u32, v, 10) catch fail("invalid --model '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--keep-chains")) {
+            var it = std.mem.splitScalar(u8, nextVal(args, &i, a), ',');
+            while (it.next()) |c| {
+                const t = std.mem.trim(u8, c, " ");
+                if (t.len > 0) try keep_chains_list.append(arena, t);
+            }
+        } else if (std.mem.eql(u8, a, "--remove-chains")) {
+            var it = std.mem.splitScalar(u8, nextVal(args, &i, a), ',');
+            while (it.next()) |c| {
+                const t = std.mem.trim(u8, c, " ");
+                if (t.len > 0) try remove_chains_list.append(arena, t);
+            }
+        } else if (std.mem.eql(u8, a, "--keep-heterogens")) {
+            const v = nextVal(args, &i, a);
+            if (std.ascii.eqlIgnoreCase(v, "all")) {
+                cfg.heterogens = .all;
+            } else if (std.ascii.eqlIgnoreCase(v, "water")) {
+                cfg.heterogens = .water;
+            } else if (std.ascii.eqlIgnoreCase(v, "ligands")) {
+                cfg.heterogens = .ligands;
+            } else if (std.ascii.eqlIgnoreCase(v, "none")) {
+                cfg.heterogens = .none;
+            } else fail("invalid --keep-heterogens '{s}' (want all, water, ligands, or none)", .{v});
+        } else if (std.mem.eql(u8, a, "--no-replace-nonstd")) {
+            cfg.replace_nonstandard = false;
+        } else if (std.mem.eql(u8, a, "--mutate")) {
+            const v = nextVal(args, &i, a);
+            var it = std.mem.splitScalar(u8, v, ':');
+            const ch = it.next() orelse fail("invalid --mutate '{s}' (want CHAIN:RESNUM:NEW3)", .{v});
+            const sq = it.next() orelse fail("invalid --mutate '{s}' (want CHAIN:RESNUM:NEW3)", .{v});
+            const nw = it.next() orelse fail("invalid --mutate '{s}' (want CHAIN:RESNUM:NEW3)", .{v});
+            const res_num = std.fmt.parseInt(i32, sq, 10) catch fail("invalid residue number in --mutate '{s}'", .{v});
+            try mut_list.append(arena, .{ .chain_id = ch, .res_seq = res_num, .new_comp = nw });
+        } else if (std.mem.eql(u8, a, "--no-missing-residues")) {
+            cfg.add_missing_residues = false;
+        } else if (std.mem.eql(u8, a, "--include-terminal-loops")) {
+            cfg.skip_terminal_loops = false;
+        } else if (std.mem.eql(u8, a, "--max-loop-len")) {
+            const v = nextVal(args, &i, a);
+            cfg.max_loop_len = std.fmt.parseInt(u32, v, 10) catch fail("invalid --max-loop-len '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--no-missing-atoms")) {
+            cfg.add_missing_atoms = false;
+        } else if (std.mem.eql(u8, a, "--no-oxt")) {
+            cfg.add_terminal_oxt = false;
+        } else if (std.mem.eql(u8, a, "--no-hydrogens")) {
+            cfg.add_hydrogens = false;
+        } else if (std.mem.eql(u8, a, "--ph")) {
+            const v = nextVal(args, &i, a);
+            cfg.ph = std.fmt.parseFloat(f32, v) catch fail("invalid --ph '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--no-pka")) {
+            cfg.use_pka = false;
+        } else if (std.mem.eql(u8, a, "--no-opt")) {
+            cfg.optimize_hydrogens = false;
+        } else if (std.mem.eql(u8, a, "--no-flip")) {
+            cfg.flip_asn_gln_his = false;
+        } else if (std.mem.eql(u8, a, "--water-h")) {
+            cfg.add_water_hydrogens = true;
+        } else if (std.mem.eql(u8, a, "--validate-poses")) {
+            cfg.validate_poses = true;
+        } else if (std.mem.eql(u8, a, "--json")) {
+            json_path = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "-q") or std.mem.eql(u8, a, "--quiet")) {
+            cfg.quiet = true;
+        } else if (!std.mem.startsWith(u8, a, "-")) {
+            input_path = a;
+        } else {
+            fail("unknown option '{s}' (see --help)", .{a});
+        }
+    }
+
+    const in_path = input_path orelse fail("missing input file (see --help)", .{});
+    cfg.keep_chains = keep_chains_list.items;
+    cfg.remove_chains = remove_chains_list.items;
+    cfg.mutations = mut_list.items;
+
+    const t0 = std.Io.Clock.awake.now(io);
+    const raw = zhyd.run.readFile(gpa, in_path) catch |err|
+        fail("read '{s}': {s}", .{ in_path, @errorName(err) });
+    defer gpa.free(raw);
+
+    const is_pdb = (zhyd.run.detectFormat(in_path) == .pdb);
+    var res = zfixer.fixer.fixBuffer(gpa, raw, is_pdb, cfg) catch |err|
+        fail("fix '{s}': {s}", .{ in_path, @errorName(err) });
+    defer res.model.deinit();
+    defer res.report.deinit();
+
+    try zfixer.writer.writeStructure(io, out_path, &res.model, res.report.disulfides);
+    const t1 = std.Io.Clock.awake.now(io);
+    const ms = elapsedMs(t0, t1);
+
+    if (!cfg.quiet) {
+        const r = res.report;
+        std.debug.print("zfixer {s}: {s} -> {s} ({d:.1} ms)\n", .{ build_options.version, in_path, out_path, ms });
+        std.debug.print("  Repairs: altlocs=-{d} | nonstd={d} | heterogens=-{d} | mutations={d} | loops={d} (+{d} res) | heavy_atoms=+{d} | OXT=+{d} | SS={d}\n", .{
+            r.n_altlocs_removed,
+            r.n_nonstandard_replaced,
+            r.n_heterogens_removed,
+            r.n_mutations_applied,
+            r.n_missing_loops_built,
+            r.n_missing_residues_added,
+            r.n_missing_heavy_atoms_added,
+            r.n_oxt_added,
+            r.n_disulfides,
+        });
+        std.debug.print("  zhyd:    +{d} hydrogens (pH={d:.1}, pKa={any}, movers_opt={d}) | Output: {d} chains, {d} residues, {d} atoms\n", .{
+            r.n_hydrogens_added, cfg.ph, cfg.use_pka, r.n_movers_optimized, r.n_final_chains, r.n_final_residues, r.n_final_atoms,
+        });
+        for (r.pose_reports) |pr| {
+            std.debug.print("  [posebusters] {s} {s}:{d} ({d} atoms, {d} bonds): PB-valid={any} ({d}/{d}) | min_d={d:.2}A clash={d} vol_ov={d:.2}% ring_dev={d:.3}A\n", .{
+                pr.compSlice(),
+                pr.chainSlice(),
+                pr.seq_id,
+                pr.n_heavy_atoms,
+                pr.n_bonds,
+                pr.isPbValid(),
+                pr.passedCount(),
+                zfixer.posebusters.PoseReport.total_checks,
+                pr.min_protein_dist,
+                pr.n_protein_clashes,
+                pr.volume_overlap * 100.0,
+                pr.max_ring_dev,
+            });
+        }
+    }
+
+    if (json_path) |jp| {
+        const jf = try std.Io.Dir.cwd().createFile(io, jp, .{});
+        defer jf.close(io);
+        var jbuf: [16 * 1024]u8 = undefined;
+        var jfw = jf.writerStreaming(io, &jbuf);
+        const jw = &jfw.interface;
+        const r = res.report;
+        try jw.print(
+            "{{\n  \"version\": \"{s}\",\n  \"input\": \"{s}\",\n  \"output\": \"{s}\",\n  \"elapsed_ms\": {d:.2},\n  \"altlocs_removed\": {d},\n  \"nonstandard_replaced\": {d},\n  \"heterogens_removed\": {d},\n  \"mutations_applied\": {d},\n  \"missing_loops_built\": {d},\n  \"missing_residues_added\": {d},\n  \"missing_heavy_atoms_added\": {d},\n  \"oxt_added\": {d},\n  \"disulfides\": {d},\n  \"hydrogens_added\": {d},\n  \"movers_optimized\": {d},\n  \"final_chains\": {d},\n  \"final_residues\": {d},\n  \"final_atoms\": {d}\n}}\n",
+            .{
+                build_options.version,
+                in_path,
+                out_path,
+                ms,
+                r.n_altlocs_removed,
+                r.n_nonstandard_replaced,
+                r.n_heterogens_removed,
+                r.n_mutations_applied,
+                r.n_missing_loops_built,
+                r.n_missing_residues_added,
+                r.n_missing_heavy_atoms_added,
+                r.n_oxt_added,
+                r.n_disulfides,
+                r.n_hydrogens_added,
+                r.n_movers_optimized,
+                r.n_final_chains,
+                r.n_final_residues,
+                r.n_final_atoms,
+            },
+        );
+        try jw.flush();
+    }
+}

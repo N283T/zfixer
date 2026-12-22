@@ -1,0 +1,21 @@
+.{
+    .name = .zfixer,
+    .version = "0.1.0",
+    .fingerprint = 0xb744037a6cd6a3a1,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .zhyd = .{
+            .path = "../zhyd",
+        },
+        .zchem = .{
+            .path = "../zchem",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "README.md",
+        "LICENSE",
+    },
+}
