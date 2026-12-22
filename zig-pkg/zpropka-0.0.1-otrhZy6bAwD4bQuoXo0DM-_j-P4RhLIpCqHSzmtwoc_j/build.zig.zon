@@ -1,0 +1,7 @@
+.{
+    .name = .zpropka,
+    .version = "0.0.1",
+    .minimum_zig_version = "0.17.0",
+    .paths = .{ "build.zig", "build.zig.zon", "src", "LICENSE", "NOTICE.md" },
+    .fingerprint = 0xd64c82d267e1daa2,
+}

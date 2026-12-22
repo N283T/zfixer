@@ -87,6 +87,23 @@ pub fn atomTypeToAtomicNum(t: zhyd.element.AtomType) u8 {
         .Ni => 28,
         .Cu => 29,
         .Zn => 30,
+        .B => 5,
+        .Si => 14,
+        .As => 33,
+        .Rb => 37,
+        .Sr => 38,
+        .Mo => 42,
+        .Ag => 47,
+        .Cd => 48,
+        .Sn => 50,
+        .Cs => 55,
+        .Ba => 56,
+        .W => 74,
+        .Pt => 78,
+        .Au => 79,
+        .Hg => 80,
+        .Pb => 82,
+        .U => 92,
         else => 6,
     };
 }
@@ -135,6 +152,31 @@ pub fn validateModelLigands(allocator: Allocator, mdl: *const zhyd.model.Model) 
         }
     }
 
+    // Track atom indices covalently bonded across residues (from mdl.bonds) to exclude them from steric clash checks
+    var cov_pairs = std.AutoHashMap(u64, void).init(allocator);
+    defer cov_pairs.deinit();
+    for (mdl.bonds.items) |b| {
+        if (b.source == .struct_conn or b.source == .branch_link) {
+            const lo: u64 = @min(b.atom_1, b.atom_2);
+            const hi: u64 = @max(b.atom_1, b.atom_2);
+            try cov_pairs.put((lo << 32) | hi, {});
+        }
+    }
+
+    // Also track global atom indices for prot atoms for covalent exclusion
+    var prot_gidx: std.ArrayListUnmanaged(u32) = .empty;
+    defer prot_gidx.deinit(allocator);
+    for (mdl.residues.items) |res| {
+        const comp = res.compIdSlice();
+        if (templates.lookupTemplate(comp) != null) {
+            var ai = res.atom_start;
+            while (ai < res.atom_end) : (ai += 1) {
+                if (mdl.atoms.items[ai].is_hydrogen) continue;
+                try prot_gidx.append(allocator, ai);
+            }
+        }
+    }
+
     var reports: std.ArrayListUnmanaged(PoseReport) = .empty;
     errdefer reports.deinit(allocator);
 
@@ -146,11 +188,20 @@ pub fn validateModelLigands(allocator: Allocator, mdl: *const zhyd.model.Model) 
         defer pts.deinit(allocator);
         var zs: std.ArrayListUnmanaged(u8) = .empty;
         defer zs.deinit(allocator);
+        var lig_gidx: std.ArrayListUnmanaged(u32) = .empty;
+        defer lig_gidx.deinit(allocator);
 
-        for (mdl.residueAtoms(res)) |a| {
+        var has_non_finite = false;
+        var lai = res.atom_start;
+        while (lai < res.atom_end) : (lai += 1) {
+            const a = mdl.atoms.items[lai];
             if (a.is_hydrogen) continue;
+            if (!std.math.isFinite(a.pos.x) or !std.math.isFinite(a.pos.y) or !std.math.isFinite(a.pos.z)) {
+                has_non_finite = true;
+            }
             try pts.append(allocator, .{ a.pos.x, a.pos.y, a.pos.z });
             try zs.append(allocator, atomTypeToAtomicNum(a.element_type));
+            try lig_gidx.append(allocator, lai);
         }
         const N = pts.items.len;
         if (N < 4) continue; // skip single-atom ions / tiny salts
@@ -164,6 +215,19 @@ pub fn validateModelLigands(allocator: Allocator, mdl: *const zhyd.model.Model) 
             const cidl = @min(cid.len, 4);
             @memcpy(rep.chain_id[0..cidl], cid[0..cidl]);
             rep.chain_len = @intCast(cidl);
+        }
+
+        if (has_non_finite) {
+            rep.all_atoms_connected = false;
+            rep.bond_lengths_ok = false;
+            rep.bond_angles_ok = false;
+            rep.no_internal_clash = false;
+            rep.ring_flatness_ok = false;
+            rep.not_too_far_away = false;
+            rep.no_protein_clash = false;
+            rep.no_volume_clash = false;
+            try reports.append(allocator, rep);
+            continue;
         }
 
         // Perceive covalent bonds via zchem rb0 covalent threshold (d <= (rb0_i + rb0_j) * 1.25 + 0.15)
@@ -182,11 +246,11 @@ pub fn validateModelLigands(allocator: Allocator, mdl: *const zhyd.model.Model) 
                     try adj[i].append(allocator, j);
                     try adj[j].append(allocator, i);
                     rep.n_bonds += 1;
-                    // Check bond length bounds (±20% of covalent range [0.78*sum, 1.08*sum])
+                    // Check bond length bounds (PoseBusters dock.yml: threshold_bad_bond_length = 0.25)
                     const d_cov = rcov(zs.items[i]) + rcov(zs.items[j]);
                     const lb = d_cov * 0.72;
-                    const ub = d_cov * 1.15;
-                    if (d < lb * 0.80 or d > ub * 1.20) rep.bond_lengths_ok = false;
+                    const ub = d_cov * 1.08;
+                    if (d < lb * 0.75 or d > ub * 1.25) rep.bond_lengths_ok = false;
                 }
             }
         }
@@ -194,7 +258,8 @@ pub fn validateModelLigands(allocator: Allocator, mdl: *const zhyd.model.Model) 
         // Graph distance via BFS
         const gdist = try allocator.alloc(u16, N * N);
         defer allocator.free(gdist);
-        @memset(gdist, 999);
+        const INF_DIST: u16 = std.math.maxInt(u16);
+        @memset(gdist, INF_DIST);
         const queue = try allocator.alloc(usize, N);
         defer allocator.free(queue);
         for (0..N) |s| {
@@ -217,13 +282,13 @@ pub fn validateModelLigands(allocator: Allocator, mdl: *const zhyd.model.Model) 
             }
         }
         for (0..N) |i| {
-            if (gdist[i] >= 999) {
+            if (gdist[i] == INF_DIST) {
                 rep.all_atoms_connected = false;
                 break;
             }
         }
 
-        // 1,3 angles
+        // 1,3 angles (PoseBusters dock.yml: threshold_bad_angle = 0.25)
         for (0..N) |c| {
             const nb = adj[c].items;
             for (0..nb.len) |ni| {
@@ -236,12 +301,12 @@ pub fn validateModelLigands(allocator: Allocator, mdl: *const zhyd.model.Model) 
                     const d_obs = dist3(pts.items[a], pts.items[b]);
                     const lb = @sqrt(@max(0.01, da * da + db * db - 2.0 * da * db * @cos(85.0 * std.math.pi / 180.0)));
                     const ub = da + db;
-                    if (d_obs < lb * 0.80 or d_obs > ub * 1.20) rep.bond_angles_ok = false;
+                    if (d_obs < lb * 0.75 or d_obs > ub * 1.25) rep.bond_angles_ok = false;
                 }
             }
         }
 
-        // 1,4+ internal clashes
+        // 1,4+ internal clashes (PoseBusters dock.yml: threshold_clash = 0.30)
         for (0..N) |i| {
             for (i + 1..N) |j| {
                 const gd = gdist[i * N + j];
@@ -249,19 +314,54 @@ pub fn validateModelLigands(allocator: Allocator, mdl: *const zhyd.model.Model) 
                 const d = dist3(pts.items[i], pts.items[j]);
                 const vsum = rvdw(zs.items[i]) + rvdw(zs.items[j]);
                 const vdw_lb = if (gd == 3) 0.65 * vsum else 0.78 * vsum;
-                if (d < 0.80 * vdw_lb) rep.no_internal_clash = false;
+                if (d < 0.70 * vdw_lb) rep.no_internal_clash = false;
             }
         }
 
-        // Planar 5/6-membered aromatic-like rings (all ring atoms with bond length <= 1.44 A)
+        // Planar 5/6-membered aromatic-like rings (element-aware cutoffs: handles thiophene/selenophene!)
+        // + double-bond flatness (short sp2 bonds with deg >= 2 on both ends)
+        // PoseBusters dock.yml: threshold_flatness = 0.25 A
         var max_rdev: f64 = 0.0;
         for (0..N) |start| {
             var path: [6]usize = undefined;
             path[0] = start;
-            checkPlanarRings(adj, pts.items, start, &path, 1, &max_rdev);
+            checkPlanarRings(adj, pts.items, zs.items, start, &path, 1, &max_rdev);
+        }
+        for (0..N) |u| {
+            if (adj[u].items.len < 2 or adj[u].items.len > 3) continue;
+            for (adj[u].items) |v| {
+                if (v <= u) continue;
+                if (adj[v].items.len < 2 or adj[v].items.len > 3) continue;
+                const d_uv = dist3(pts.items[u], pts.items[v]);
+                const d_double_max = 0.90 * (rcov(zs.items[u]) + rcov(zs.items[v]));
+                if (d_uv <= d_double_max) {
+                    var sp2_pts: [6][3]f64 = undefined;
+                    var sp2_n: usize = 0;
+                    sp2_pts[sp2_n] = pts.items[u];
+                    sp2_n += 1;
+                    sp2_pts[sp2_n] = pts.items[v];
+                    sp2_n += 1;
+                    for (adj[u].items) |nb| {
+                        if (nb != v and sp2_n < 6) {
+                            sp2_pts[sp2_n] = pts.items[nb];
+                            sp2_n += 1;
+                        }
+                    }
+                    for (adj[v].items) |nb| {
+                        if (nb != u and sp2_n < 6) {
+                            sp2_pts[sp2_n] = pts.items[nb];
+                            sp2_n += 1;
+                        }
+                    }
+                    if (sp2_n >= 4) {
+                        const dd = maxDistToPlane(sp2_pts[0..sp2_n]);
+                        if (dd > max_rdev) max_rdev = dd;
+                    }
+                }
+            }
         }
         rep.max_ring_dev = @floatCast(max_rdev);
-        if (max_rdev > 0.12) rep.ring_flatness_ok = false;
+        if (max_rdev > 0.25) rep.ring_flatness_ok = false;
 
         // Intermolecular checks against polymer heavy atoms
         if (prot.items.len > 0) {
@@ -271,13 +371,19 @@ pub fn validateModelLigands(allocator: Allocator, mdl: *const zhyd.model.Model) 
             var near_p: std.ArrayListUnmanaged(NearP) = .empty;
             defer near_p.deinit(allocator);
 
-            for (prot.items) |pa| {
+            for (prot.items, 0..) |pa, pi| {
+                const pgi = prot_gidx.items[pi];
                 const rj = rvdw(pa.z);
                 var min_dj: f64 = std.math.inf(f64);
                 for (0..N) |i| {
+                    const lgi = lig_gidx.items[i];
+                    const lo: u64 = @min(lgi, pgi);
+                    const hi: u64 = @max(lgi, pgi);
+                    const is_cov = cov_pairs.contains((lo << 32) | hi);
                     const d = dist3(pts.items[i], pa.pos);
                     if (d < min_dj) min_dj = d;
                     if (d < min_d) min_d = d;
+                    if (is_cov) continue;
                     const rel = d / (rvdw(zs.items[i]) + rj);
                     if (rel < min_rel) min_rel = rel;
                     if (rel < 0.75) {
@@ -303,7 +409,18 @@ pub fn validateModelLigands(allocator: Allocator, mdl: *const zhyd.model.Model) 
                         bmax[d] = @max(bmax[d], pts.items[i][d] + lr[i]);
                     }
                 }
-                const step: f64 = 0.25;
+                // Guard against degenerate/huge bounding box causing runaway voxel iteration
+                const span_x = bmax[0] - bmin[0];
+                const span_y = bmax[1] - bmin[1];
+                const span_z = bmax[2] - bmin[2];
+                const max_voxels: f64 = 8_000_000.0;
+                const raw_step: f64 = 0.25;
+                const est_voxels = (span_x / raw_step) * (span_y / raw_step) * (span_z / raw_step);
+                const step: f64 = if (est_voxels > max_voxels)
+                    raw_step * std.math.cbrt(est_voxels / max_voxels)
+                else
+                    raw_step;
+
                 var n_lv: usize = 0;
                 var n_ov: usize = 0;
                 var x = bmin[0];
@@ -338,7 +455,8 @@ pub fn validateModelLigands(allocator: Allocator, mdl: *const zhyd.model.Model) 
                 }
                 const ov = if (n_lv > 0) @as(f64, @floatFromInt(n_ov)) / @as(f64, @floatFromInt(n_lv)) else 0.0;
                 rep.volume_overlap = @floatCast(ov);
-                if (ov > 0.05) rep.no_volume_clash = false;
+                // PoseBusters dock.yml: max_volume_overlap = 0.075
+                if (ov > 0.075) rep.no_volume_clash = false;
             }
         }
 
@@ -351,6 +469,7 @@ pub fn validateModelLigands(allocator: Allocator, mdl: *const zhyd.model.Model) 
 fn checkPlanarRings(
     adj: []const std.ArrayListUnmanaged(usize),
     pts: []const [3]f64,
+    zs: []const u8,
     start: usize,
     path: *[6]usize,
     depth: usize,
@@ -358,7 +477,9 @@ fn checkPlanarRings(
 ) void {
     const cur = path[depth - 1];
     for (adj[cur].items) |nxt| {
-        if (dist3(pts[cur], pts[nxt]) > 1.44) continue; // aromatic/conjugated ring bonds <= 1.44 A
+        // Element-aware aromatic bond cutoff: handles thiophene (C-S ~1.71 A) & selenophene (C-Se ~1.86 A)
+        const max_arom = @max(1.44, 0.99 * (rcov(zs[cur]) + rcov(zs[nxt])));
+        if (dist3(pts[cur], pts[nxt]) > max_arom) continue;
         if (nxt == start and (depth == 5 or depth == 6)) {
             if (path[1] < path[depth - 1]) {
                 var rp: [6][3]f64 = undefined;
@@ -378,7 +499,7 @@ fn checkPlanarRings(
         }
         if (seen) continue;
         path[depth] = nxt;
-        checkPlanarRings(adj, pts, start, path, depth + 1, max_dev);
+        checkPlanarRings(adj, pts, zs, start, path, depth + 1, max_dev);
     }
 }
 

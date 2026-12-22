@@ -413,6 +413,63 @@ const atoms_DT = [_]TemplateAtom{
     .{ .name = "C6", .element = 6, .pos = .{ 0.274, -1.015, -0.536 } },
 };
 
+const atoms_ACE = [_]TemplateAtom{
+    .{ .name = "CH3", .element = 6, .pos = .{ -1.240, 0.000, 0.000 } },
+    .{ .name = "C", .element = 6, .pos = .{ 0.250, 0.000, 0.000 } },
+    .{ .name = "O", .element = 8, .pos = .{ 0.870, 1.070, 0.000 } },
+};
+const atoms_NME = [_]TemplateAtom{
+    .{ .name = "N", .element = 7, .pos = .{ 0.000, 0.000, 0.000 } },
+    .{ .name = "C", .element = 6, .pos = .{ 1.450, 0.000, 0.000 } },
+};
+const atoms_I = [_]TemplateAtom{
+    .{ .name = "P", .element = 15, .pos = .{ -1.010, -0.360, 5.697 } },
+    .{ .name = "OP1", .element = 8, .pos = .{ -1.697, 0.939, 5.533 } },
+    .{ .name = "OP2", .element = 8, .pos = .{ 0.226, -0.188, 6.714 } },
+    .{ .name = "O5'", .element = 8, .pos = .{ -0.464, -0.863, 4.269 } },
+    .{ .name = "C5'", .element = 6, .pos = .{ 0.443, 0.134, 3.798 } },
+    .{ .name = "C4'", .element = 6, .pos = .{ 1.001, -0.283, 2.437 } },
+    .{ .name = "O4'", .element = 8, .pos = .{ -0.066, -0.401, 1.471 } },
+    .{ .name = "C3'", .element = 6, .pos = .{ 1.926, 0.815, 1.871 } },
+    .{ .name = "O3'", .element = 8, .pos = .{ 3.296, 0.499, 2.128 } },
+    .{ .name = "C2'", .element = 6, .pos = .{ 1.642, 0.801, 0.351 } },
+    .{ .name = "O2'", .element = 8, .pos = .{ 2.828, 0.477, -0.377 } },
+    .{ .name = "C1'", .element = 6, .pos = .{ 0.576, -0.303, 0.182 } },
+    .{ .name = "N9", .element = 7, .pos = .{ -0.396, 0.079, -0.845 } },
+    .{ .name = "C8", .element = 6, .pos = .{ -1.539, 0.797, -0.645 } },
+    .{ .name = "N7", .element = 7, .pos = .{ -2.165, 0.954, -1.775 } },
+    .{ .name = "C5", .element = 6, .pos = .{ -1.463, 0.348, -2.764 } },
+    .{ .name = "C6", .element = 6, .pos = .{ -1.655, 0.196, -4.157 } },
+    .{ .name = "O6", .element = 8, .pos = .{ -2.633, 0.672, -4.708 } },
+    .{ .name = "N1", .element = 7, .pos = .{ -0.725, -0.484, -4.862 } },
+    .{ .name = "C2", .element = 6, .pos = .{ 0.360, -1.017, -4.234 } },
+    .{ .name = "N3", .element = 7, .pos = .{ 0.550, -0.883, -2.941 } },
+    .{ .name = "C4", .element = 6, .pos = .{ -0.325, -0.217, -2.179 } },
+};
+const atoms_DI = [_]TemplateAtom{
+    .{ .name = "P", .element = 15, .pos = .{ -0.924, -0.420, 5.658 } },
+    .{ .name = "OP1", .element = 8, .pos = .{ -1.880, 0.667, 5.353 } },
+    .{ .name = "OP2", .element = 8, .pos = .{ 0.206, 0.125, 6.664 } },
+    .{ .name = "O5'", .element = 8, .pos = .{ -0.232, -0.925, 4.295 } },
+    .{ .name = "C5'", .element = 6, .pos = .{ 0.444, 0.201, 3.734 } },
+    .{ .name = "C4'", .element = 6, .pos = .{ 1.127, -0.212, 2.429 } },
+    .{ .name = "O4'", .element = 8, .pos = .{ 0.147, -0.570, 1.428 } },
+    .{ .name = "C3'", .element = 6, .pos = .{ 1.870, 0.992, 1.796 } },
+    .{ .name = "O3'", .element = 8, .pos = .{ 3.188, 1.119, 2.335 } },
+    .{ .name = "C2'", .element = 6, .pos = .{ 1.920, 0.593, 0.302 } },
+    .{ .name = "C1'", .element = 6, .pos = .{ 0.791, -0.444, 0.150 } },
+    .{ .name = "N9", .element = 7, .pos = .{ -0.174, 0.012, -0.852 } },
+    .{ .name = "C8", .element = 6, .pos = .{ -1.278, 0.778, -0.618 } },
+    .{ .name = "N7", .element = 7, .pos = .{ -1.910, 0.995, -1.735 } },
+    .{ .name = "C5", .element = 6, .pos = .{ -1.251, 0.383, -2.749 } },
+    .{ .name = "C6", .element = 6, .pos = .{ -1.467, 0.278, -4.143 } },
+    .{ .name = "O6", .element = 8, .pos = .{ -2.427, 0.815, -4.668 } },
+    .{ .name = "N1", .element = 7, .pos = .{ -0.579, -0.426, -4.878 } },
+    .{ .name = "C2", .element = 6, .pos = .{ 0.487, -1.027, -4.280 } },
+    .{ .name = "N3", .element = 7, .pos = .{ 0.698, -0.938, -2.986 } },
+    .{ .name = "C4", .element = 6, .pos = .{ -0.133, -0.251, -2.194 } },
+};
+
 pub fn lookupTemplate(comp_id: []const u8) ?*const ResidueTemplate {
     for (&all_templates) |*t| {
         if (std.mem.eql(u8, t.comp_id, comp_id)) return t;
@@ -457,7 +514,15 @@ pub const all_templates = [_]ResidueTemplate{
     .{ .comp_id = "DG", .code1 = 'G', .is_protein = false, .is_nucleic = true, .atoms = &atoms_DG },
     .{ .comp_id = "DC", .code1 = 'C', .is_protein = false, .is_nucleic = true, .atoms = &atoms_DC },
     .{ .comp_id = "DT", .code1 = 'T', .is_protein = false, .is_nucleic = true, .atoms = &atoms_DT },
+    .{ .comp_id = "I", .code1 = 'I', .is_protein = false, .is_nucleic = true, .atoms = &atoms_I },
+    .{ .comp_id = "DI", .code1 = 'I', .is_protein = false, .is_nucleic = true, .atoms = &atoms_DI },
+    .{ .comp_id = "ACE", .code1 = 'X', .is_protein = true, .is_nucleic = false, .atoms = &atoms_ACE },
+    .{ .comp_id = "NME", .code1 = 'X', .is_protein = true, .is_nucleic = false, .atoms = &atoms_NME },
 };
+
+pub fn isUnknownPolymer(comp_id: []const u8) bool {
+    return std.mem.eql(u8, comp_id, "UNK") or std.mem.eql(u8, comp_id, "N") or std.mem.eql(u8, comp_id, "DN");
+}
 
 pub fn isWater(comp_id: []const u8) bool {
     return std.mem.eql(u8, comp_id, "HOH") or std.mem.eql(u8, comp_id, "WAT") or
@@ -469,11 +534,10 @@ pub fn isWater(comp_id: []const u8) bool {
 pub fn isBufferOrSolvent(comp_id: []const u8) bool {
     if (isWater(comp_id)) return true;
     const buffers = [_][]const u8{
-        "SO4", "PO4", "GOL", "EDO", "PEG", "PGE", "MPD", "DMS",   "DMSO",
-        "ACE", "ACT", "CIT", "FMT", "TRS", "MES", "EPE", "HEPES", "NO3",
-        "CL",  "BR",  "IOD", "NA",  "K",   "CS",  "RB",  "NH4",   "BCT",
-        "CO3", "1PE", "P6G", "PG4", "2PE", "PE4", "PE8", "BME",   "DTT",
-        "IMD",
+        "SO4", "PO4", "GOL", "EDO", "PEG", "PGE", "MPD",   "DMS", "DMSO",
+        "ACT", "CIT", "FMT", "TRS", "MES", "EPE", "HEPES", "NO3", "CL",
+        "BR",  "IOD", "NA",  "K",   "CS",  "RB",  "NH4",   "BCT", "CO3",
+        "1PE", "P6G", "PG4", "2PE", "PE4", "PE8", "BME",   "DTT", "IMD",
     };
     for (buffers) |b| {
         if (std.mem.eql(u8, comp_id, b)) return true;
@@ -508,34 +572,35 @@ pub const nonstandard_substitutions = [_]SubEntry{
     .{ .mod = "DLE", .std_name = "LEU" }, .{ .mod = "DLY", .std_name = "LYS" }, .{ .mod = "DNP", .std_name = "ALA" },
     .{ .mod = "DPN", .std_name = "PHE" }, .{ .mod = "DPR", .std_name = "PRO" }, .{ .mod = "DSN", .std_name = "SER" },
     .{ .mod = "DSP", .std_name = "ASP" }, .{ .mod = "DTH", .std_name = "THR" }, .{ .mod = "DTR", .std_name = "TRP" },
-    .{ .mod = "DTY", .std_name = "TYR" }, .{ .mod = "DVA", .std_name = "VAL" }, .{ .mod = "EFC", .std_name = "CYS" },
-    .{ .mod = "FLA", .std_name = "ALA" }, .{ .mod = "FME", .std_name = "MET" }, .{ .mod = "GGL", .std_name = "GLU" },
-    .{ .mod = "GL3", .std_name = "GLY" }, .{ .mod = "GLH", .std_name = "GLU" }, .{ .mod = "GLZ", .std_name = "GLY" },
-    .{ .mod = "GMA", .std_name = "GLU" }, .{ .mod = "GSC", .std_name = "GLY" }, .{ .mod = "HAC", .std_name = "ALA" },
-    .{ .mod = "HAR", .std_name = "ARG" }, .{ .mod = "HIC", .std_name = "HIS" }, .{ .mod = "HID", .std_name = "HIS" },
-    .{ .mod = "HIE", .std_name = "HIS" }, .{ .mod = "HIP", .std_name = "HIS" }, .{ .mod = "HMR", .std_name = "ARG" },
-    .{ .mod = "HPQ", .std_name = "PHE" }, .{ .mod = "HTR", .std_name = "TRP" }, .{ .mod = "HYP", .std_name = "PRO" },
-    .{ .mod = "IAS", .std_name = "ASP" }, .{ .mod = "IIL", .std_name = "ILE" }, .{ .mod = "IYR", .std_name = "TYR" },
-    .{ .mod = "KCX", .std_name = "LYS" }, .{ .mod = "LLP", .std_name = "LYS" }, .{ .mod = "LLY", .std_name = "LYS" },
-    .{ .mod = "LTR", .std_name = "TRP" }, .{ .mod = "LYM", .std_name = "LYS" }, .{ .mod = "LYZ", .std_name = "LYS" },
-    .{ .mod = "MAA", .std_name = "ALA" }, .{ .mod = "MEN", .std_name = "ASN" }, .{ .mod = "MHS", .std_name = "HIS" },
-    .{ .mod = "MIS", .std_name = "SER" }, .{ .mod = "MK8", .std_name = "LEU" }, .{ .mod = "MLE", .std_name = "LEU" },
-    .{ .mod = "MLY", .std_name = "LYS" }, .{ .mod = "MPQ", .std_name = "GLY" }, .{ .mod = "MSA", .std_name = "GLY" },
-    .{ .mod = "MSE", .std_name = "MET" }, .{ .mod = "MVA", .std_name = "VAL" }, .{ .mod = "NEM", .std_name = "HIS" },
-    .{ .mod = "NEP", .std_name = "HIS" }, .{ .mod = "NLE", .std_name = "LEU" }, .{ .mod = "NLN", .std_name = "LEU" },
-    .{ .mod = "NLP", .std_name = "LEU" }, .{ .mod = "NMC", .std_name = "GLY" }, .{ .mod = "OAS", .std_name = "SER" },
-    .{ .mod = "OCS", .std_name = "CYS" }, .{ .mod = "OMT", .std_name = "MET" }, .{ .mod = "PAQ", .std_name = "TYR" },
-    .{ .mod = "PCA", .std_name = "GLU" }, .{ .mod = "PEC", .std_name = "CYS" }, .{ .mod = "PHI", .std_name = "PHE" },
-    .{ .mod = "PHL", .std_name = "PHE" }, .{ .mod = "PR3", .std_name = "CYS" }, .{ .mod = "PRR", .std_name = "ALA" },
-    .{ .mod = "PTR", .std_name = "TYR" }, .{ .mod = "PYX", .std_name = "CYS" }, .{ .mod = "SAC", .std_name = "SER" },
-    .{ .mod = "SAR", .std_name = "GLY" }, .{ .mod = "SCH", .std_name = "CYS" }, .{ .mod = "SCS", .std_name = "CYS" },
-    .{ .mod = "SCY", .std_name = "CYS" }, .{ .mod = "SEL", .std_name = "SER" }, .{ .mod = "SEP", .std_name = "SER" },
-    .{ .mod = "SET", .std_name = "SER" }, .{ .mod = "SHC", .std_name = "CYS" }, .{ .mod = "SHR", .std_name = "LYS" },
-    .{ .mod = "SMC", .std_name = "CYS" }, .{ .mod = "SOC", .std_name = "CYS" }, .{ .mod = "STY", .std_name = "TYR" },
-    .{ .mod = "SVA", .std_name = "SER" }, .{ .mod = "TIH", .std_name = "ALA" }, .{ .mod = "TPL", .std_name = "TRP" },
-    .{ .mod = "TPO", .std_name = "THR" }, .{ .mod = "TPQ", .std_name = "ALA" }, .{ .mod = "TRG", .std_name = "LYS" },
-    .{ .mod = "TRO", .std_name = "TRP" }, .{ .mod = "TYB", .std_name = "TYR" }, .{ .mod = "TYI", .std_name = "TYR" },
-    .{ .mod = "TYQ", .std_name = "TYR" }, .{ .mod = "TYS", .std_name = "TYR" }, .{ .mod = "TYY", .std_name = "TYR" },
+    .{ .mod = "DTY", .std_name = "TYR" }, .{ .mod = "DU", .std_name = "DT" },   .{ .mod = "DVA", .std_name = "VAL" },
+    .{ .mod = "EFC", .std_name = "CYS" }, .{ .mod = "FLA", .std_name = "ALA" }, .{ .mod = "FME", .std_name = "MET" },
+    .{ .mod = "GGL", .std_name = "GLU" }, .{ .mod = "GL3", .std_name = "GLY" }, .{ .mod = "GLH", .std_name = "GLU" },
+    .{ .mod = "GLZ", .std_name = "GLY" }, .{ .mod = "GMA", .std_name = "GLU" }, .{ .mod = "GSC", .std_name = "GLY" },
+    .{ .mod = "HAC", .std_name = "ALA" }, .{ .mod = "HAR", .std_name = "ARG" }, .{ .mod = "HIC", .std_name = "HIS" },
+    .{ .mod = "HID", .std_name = "HIS" }, .{ .mod = "HIE", .std_name = "HIS" }, .{ .mod = "HIP", .std_name = "HIS" },
+    .{ .mod = "HMR", .std_name = "ARG" }, .{ .mod = "HPQ", .std_name = "PHE" }, .{ .mod = "HTR", .std_name = "TRP" },
+    .{ .mod = "HYP", .std_name = "PRO" }, .{ .mod = "IAS", .std_name = "ASP" }, .{ .mod = "IIL", .std_name = "ILE" },
+    .{ .mod = "IYR", .std_name = "TYR" }, .{ .mod = "KCX", .std_name = "LYS" }, .{ .mod = "LLP", .std_name = "LYS" },
+    .{ .mod = "LLY", .std_name = "LYS" }, .{ .mod = "LTR", .std_name = "TRP" }, .{ .mod = "LYM", .std_name = "LYS" },
+    .{ .mod = "LYZ", .std_name = "LYS" }, .{ .mod = "MAA", .std_name = "ALA" }, .{ .mod = "MEN", .std_name = "ASN" },
+    .{ .mod = "MHS", .std_name = "HIS" }, .{ .mod = "MIS", .std_name = "SER" }, .{ .mod = "MK8", .std_name = "LEU" },
+    .{ .mod = "MLE", .std_name = "LEU" }, .{ .mod = "MLY", .std_name = "LYS" }, .{ .mod = "MPQ", .std_name = "GLY" },
+    .{ .mod = "MSA", .std_name = "GLY" }, .{ .mod = "MSE", .std_name = "MET" }, .{ .mod = "MVA", .std_name = "VAL" },
+    .{ .mod = "NEM", .std_name = "HIS" }, .{ .mod = "NEP", .std_name = "HIS" }, .{ .mod = "NLE", .std_name = "LEU" },
+    .{ .mod = "NLN", .std_name = "LEU" }, .{ .mod = "NLP", .std_name = "LEU" }, .{ .mod = "NMC", .std_name = "GLY" },
+    .{ .mod = "OAS", .std_name = "SER" }, .{ .mod = "OCS", .std_name = "CYS" }, .{ .mod = "OMT", .std_name = "MET" },
+    .{ .mod = "PAQ", .std_name = "TYR" }, .{ .mod = "PCA", .std_name = "GLU" }, .{ .mod = "PEC", .std_name = "CYS" },
+    .{ .mod = "PHI", .std_name = "PHE" }, .{ .mod = "PHL", .std_name = "PHE" }, .{ .mod = "PR3", .std_name = "CYS" },
+    .{ .mod = "PRR", .std_name = "ALA" }, .{ .mod = "PTR", .std_name = "TYR" }, .{ .mod = "PYX", .std_name = "CYS" },
+    .{ .mod = "SAC", .std_name = "SER" }, .{ .mod = "SAR", .std_name = "GLY" }, .{ .mod = "SCH", .std_name = "CYS" },
+    .{ .mod = "SCS", .std_name = "CYS" }, .{ .mod = "SCY", .std_name = "CYS" }, .{ .mod = "SEL", .std_name = "SER" },
+    .{ .mod = "SEP", .std_name = "SER" }, .{ .mod = "SET", .std_name = "SER" }, .{ .mod = "SHC", .std_name = "CYS" },
+    .{ .mod = "SHR", .std_name = "LYS" }, .{ .mod = "SMC", .std_name = "CYS" }, .{ .mod = "SOC", .std_name = "CYS" },
+    .{ .mod = "STY", .std_name = "TYR" }, .{ .mod = "SVA", .std_name = "SER" }, .{ .mod = "TIH", .std_name = "ALA" },
+    .{ .mod = "TPL", .std_name = "TRP" }, .{ .mod = "TPO", .std_name = "THR" }, .{ .mod = "TPQ", .std_name = "ALA" },
+    .{ .mod = "TRG", .std_name = "LYS" }, .{ .mod = "TRO", .std_name = "TRP" }, .{ .mod = "TYB", .std_name = "TYR" },
+    .{ .mod = "TYI", .std_name = "TYR" }, .{ .mod = "TYQ", .std_name = "TYR" }, .{ .mod = "TYS", .std_name = "TYR" },
+    .{ .mod = "TYY", .std_name = "TYR" },
 };
 
 pub fn lookupSubstitution(comp_id: []const u8) ?[]const u8 {

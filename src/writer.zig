@@ -46,6 +46,23 @@ fn elementSymbol(t: zhyd.element.AtomType, atom_name: []const u8) []const u8 {
         .Ni => "NI",
         .Cu => "CU",
         .Zn => "ZN",
+        .As => "AS",
+        .B => "B",
+        .Si => "SI",
+        .Rb => "RB",
+        .Sr => "SR",
+        .Mo => "MO",
+        .Ag => "AG",
+        .Cd => "CD",
+        .Sn => "SN",
+        .Cs => "CS",
+        .Ba => "BA",
+        .W => "W",
+        .Pt => "PT",
+        .Au => "AU",
+        .Hg => "HG",
+        .Pb => "PB",
+        .U => "U",
         else => if (atom_name.len > 0) atom_name[0..1] else "C",
     };
 }
@@ -144,32 +161,87 @@ pub fn writeCif(w: anytype, mdl: *const zhyd.model.Model, disulfides: []const Di
     );
 
     var serial: usize = 1;
-    // Collect added hydrogens grouped by residue_idx (zhyd appends added H at [original_atom_count..])
+    // Pre-index added hydrogens per residue_idx for O(R + H) output instead of O(R * H)!
+    const n_res = mdl.residues.items.len;
+    const n_added = if (mdl.original_atom_count < mdl.atoms.items.len) mdl.atoms.items.len - mdl.original_atom_count else 0;
+    const added_h_counts = try std.heap.page_allocator.alloc(usize, n_res);
+    defer std.heap.page_allocator.free(added_h_counts);
+    @memset(added_h_counts, 0);
+    if (n_added > 0) {
+        for (mdl.atoms.items[mdl.original_atom_count..]) |a| {
+            if (a.residue_idx < n_res) added_h_counts[a.residue_idx] += 1;
+        }
+    }
+    const added_h_offsets = try std.heap.page_allocator.alloc(usize, n_res + 1);
+    defer std.heap.page_allocator.free(added_h_offsets);
+    added_h_offsets[0] = 0;
+    for (0..n_res) |ri| added_h_offsets[ri + 1] = added_h_offsets[ri] + added_h_counts[ri];
+    const added_h_idx = try std.heap.page_allocator.alloc(u32, n_added);
+    defer std.heap.page_allocator.free(added_h_idx);
+    if (n_added > 0) {
+        @memset(added_h_counts, 0);
+        for (mdl.atoms.items[mdl.original_atom_count..], mdl.original_atom_count..) |a, ai| {
+            if (a.residue_idx < n_res) {
+                const pos = added_h_offsets[a.residue_idx] + added_h_counts[a.residue_idx];
+                added_h_idx[pos] = @intCast(ai);
+                added_h_counts[a.residue_idx] += 1;
+            }
+        }
+    }
+
+    var label_seq_counter: i32 = 1;
+    var prev_chain_idx: ?u32 = null;
     for (mdl.residues.items, 0..) |res, ri| {
         const comp = res.compIdSlice();
-        const is_std = (templates.lookupTemplate(comp) != null);
+        const is_std = (res.entity_type == .polymer) or (templates.lookupTemplate(comp) != null);
         const rec_type: []const u8 = if (is_std) "ATOM" else "HETATM";
         const ch = if (res.chain_idx < mdl.chains.items.len) &mdl.chains.items[res.chain_idx] else null;
-        const cid = if (ch) |c| (if (c.authSlice().len > 0) c.authSlice() else c.labelSlice()) else "A";
+        const raw_cid = if (ch) |c| (if (c.authSlice().len > 0) c.authSlice() else c.labelSlice()) else "A";
+        const cid = if (raw_cid.len == 0 or (raw_cid.len == 1 and raw_cid[0] == ' ')) "A" else raw_cid;
         const ent_id: usize = res.chain_idx + 1;
+        if (prev_chain_idx == null or prev_chain_idx.? != res.chain_idx) {
+            label_seq_counter = 1;
+            prev_chain_idx = res.chain_idx;
+        }
+        const lbl_seq = label_seq_counter;
+        if (is_std) label_seq_counter += 1;
+        const ins_ch: u8 = if (res.ins_code == 0 or res.ins_code == ' ') '?' else res.ins_code;
 
         // 1. Original / repaired heavy atoms in residue range
         for (mdl.residueAtoms(res)) |a| {
-            try writeCifAtom(w, serial, rec_type, &a, comp, cid, ent_id, is_std, res.auth_seq_id);
+            try writeCifAtom(w, serial, rec_type, &a, comp, cid, ent_id, is_std, lbl_seq, res.auth_seq_id, ins_ch);
             serial += 1;
         }
-        // 2. Added hydrogens belonging to this residue (appended by zhyd after original_atom_count)
-        // Skip scan for TIP3P solvent waters that already carry H1/H2 inside [atom_start..atom_end]
-        if (mdl.original_atom_count < mdl.atoms.items.len and !(res.entity_type == .water and res.atom_end - res.atom_start >= 3)) {
-            for (mdl.atoms.items[mdl.original_atom_count..]) |a| {
-                if (a.residue_idx == ri) {
-                    try writeCifAtom(w, serial, rec_type, &a, comp, cid, ent_id, is_std, res.auth_seq_id);
-                    serial += 1;
-                }
+        // 2. Added hydrogens belonging to this residue (O(1) slice lookup!)
+        if (n_added > 0 and !(res.entity_type == .water and res.atom_end - res.atom_start >= 3)) {
+            for (added_h_idx[added_h_offsets[ri]..added_h_offsets[ri + 1]]) |ai| {
+                try writeCifAtom(w, serial, rec_type, &mdl.atoms.items[ai], comp, cid, ent_id, is_std, lbl_seq, res.auth_seq_id, ins_ch);
+                serial += 1;
             }
         }
     }
     try w.writeAll("#\n");
+}
+
+fn writeCifToken(w: anytype, tok: []const u8) !void {
+    if (tok.len == 0) {
+        try w.writeByte('.');
+        return;
+    }
+    var needs_quote = false;
+    for (tok) |c| {
+        if (c == ' ' or c == '\t' or c == '\'' or c == '"' or c == '#' or c == ';' or c == '_' or c == '[' or c == ']') {
+            needs_quote = true;
+            break;
+        }
+    }
+    if (!needs_quote) {
+        try w.writeAll(tok);
+    } else if (std.mem.indexOfScalar(u8, tok, '"') == null) {
+        try w.print("\"{s}\"", .{tok});
+    } else {
+        try w.print("'{s}'", .{tok});
+    }
 }
 
 fn writeCifAtom(
@@ -181,39 +253,77 @@ fn writeCifAtom(
     cid: []const u8,
     ent_id: usize,
     is_std: bool,
-    seq_id: i32,
+    lbl_seq: i32,
+    auth_seq: i32,
+    ins_ch: u8,
 ) !void {
     const aname = a.nameSlice();
     const elem = elementSymbol(a.element_type, aname);
-    const quote_name = (std.mem.indexOfScalar(u8, aname, '\'') != null);
+    try w.print("{s} {d} {s} ", .{ rec_type, serial, elem });
+    try writeCifToken(w, aname);
+    try w.writeAll(" . ");
+    try writeCifToken(w, comp);
+    try w.writeByte(' ');
+    try writeCifToken(w, cid);
     if (is_std) {
-        if (quote_name) {
-            try w.print("{s} {d} {s} \"{s}\" . {s} {s} {d} {d} ? {d:.3} {d:.3} {d:.3} {d:.2} {d:.2} {d} {s} 1\n", .{
-                rec_type, serial, elem, aname, comp, cid, ent_id, seq_id, a.pos.x, a.pos.y, a.pos.z, a.occupancy, a.b_factor, seq_id, cid,
-            });
-        } else {
-            try w.print("{s} {d} {s} {s} . {s} {s} {d} {d} ? {d:.3} {d:.3} {d:.3} {d:.2} {d:.2} {d} {s} 1\n", .{
-                rec_type, serial, elem, aname, comp, cid, ent_id, seq_id, a.pos.x, a.pos.y, a.pos.z, a.occupancy, a.b_factor, seq_id, cid,
-            });
-        }
+        try w.print(" {d} {d} {c} {d:.3} {d:.3} {d:.3} {d:.2} {d:.2} {d} ", .{
+            ent_id, lbl_seq, ins_ch, a.pos.x, a.pos.y, a.pos.z, a.occupancy, a.b_factor, auth_seq,
+        });
     } else {
-        if (quote_name) {
-            try w.print("{s} {d} {s} \"{s}\" . {s} {s} {d} . ? {d:.3} {d:.3} {d:.3} {d:.2} {d:.2} {d} {s} 1\n", .{
-                rec_type, serial, elem, aname, comp, cid, ent_id, a.pos.x, a.pos.y, a.pos.z, a.occupancy, a.b_factor, seq_id, cid,
-            });
-        } else {
-            try w.print("{s} {d} {s} {s} . {s} {s} {d} . ? {d:.3} {d:.3} {d:.3} {d:.2} {d:.2} {d} {s} 1\n", .{
-                rec_type, serial, elem, aname, comp, cid, ent_id, a.pos.x, a.pos.y, a.pos.z, a.occupancy, a.b_factor, seq_id, cid,
-            });
-        }
+        try w.print(" {d} . {c} {d:.3} {d:.3} {d:.3} {d:.2} {d:.2} {d} ", .{
+            ent_id, ins_ch, a.pos.x, a.pos.y, a.pos.z, a.occupancy, a.b_factor, auth_seq,
+        });
     }
+    try writeCifToken(w, cid);
+    try w.writeAll(" 1\n");
 }
 
-fn fmtSeqId(buf: *[12]u8, seq_id: i32) []const u8 {
-    return if (seq_id >= 0)
-        std.fmt.bufPrint(buf, "{d}", .{@as(u32, @intCast(seq_id))}) catch "0"
-    else
-        std.fmt.bufPrint(buf, "-{d}", .{@as(u32, @intCast(-seq_id))}) catch "0";
+const hy36_digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+/// Encode integer into PDB fixed-width hybrid-36 format (width 4 or 5).
+/// For standard ranges (`serial <= 99999` or `-999 <= res_seq <= 9999`), emits exact decimal.
+/// Beyond those limits, emits uppercase base-36 (`A000..`, `A0000..`), preventing column shifts!
+fn fmtHybrid36(buf: []u8, val: i64, width: usize) []const u8 {
+    if (width == 5) {
+        if (val >= 0 and val <= 99999) {
+            return std.fmt.bufPrint(buf[0..5], "{d: >5}", .{@as(u64, @intCast(val))}) catch "99999";
+        }
+        var n: u64 = if (val > 99999) @intCast(val - 100000) else 0;
+        const max_extra: u64 = 26 * 36 * 36 * 36 * 36 - 1;
+        n %= (max_extra + 1);
+        const lead: u64 = 10 + n / (36 * 36 * 36 * 36);
+        var rem: u64 = n % (36 * 36 * 36 * 36);
+        buf[0] = hy36_digits[lead];
+        var pos: usize = 4;
+        while (pos >= 1) : (pos -= 1) {
+            buf[pos] = hy36_digits[rem % 36];
+            rem /= 36;
+        }
+        return buf[0..5];
+    } else {
+        // width == 4
+        if (val >= -999 and val <= 9999) {
+            if (val >= 0) {
+                return std.fmt.bufPrint(buf[0..4], "{d: >4}", .{@as(u64, @intCast(val))}) catch "9999";
+            } else {
+                var tmp: [12]u8 = undefined;
+                const neg_s = std.fmt.bufPrint(&tmp, "-{d}", .{@as(u64, @intCast(-val))}) catch "-1";
+                return std.fmt.bufPrint(buf[0..4], "{s: >4}", .{neg_s}) catch "  -1";
+            }
+        }
+        var n: u64 = if (val > 9999) @intCast(val - 10000) else 0;
+        const max_extra: u64 = 26 * 36 * 36 * 36 - 1;
+        n %= (max_extra + 1);
+        const lead: u64 = 10 + n / (36 * 36 * 36);
+        var rem: u64 = n % (36 * 36 * 36);
+        buf[0] = hy36_digits[lead];
+        var pos: usize = 3;
+        while (pos >= 1) : (pos -= 1) {
+            buf[pos] = hy36_digits[rem % 36];
+            rem /= 36;
+        }
+        return buf[0..4];
+    }
 }
 
 pub fn writePdb(w: anytype, mdl: *const zhyd.model.Model, disulfides: []const DisulfideBond, box: solvent.BoxDimensions) !void {
@@ -226,11 +336,39 @@ pub fn writePdb(w: anytype, mdl: *const zhyd.model.Model, disulfides: []const Di
     for (disulfides, 0..) |ss, i| {
         const ca: u8 = if (ss.chainASlice().len > 0) ss.chainASlice()[0] else 'A';
         const cb: u8 = if (ss.chainBSlice().len > 0) ss.chainBSlice()[0] else 'A';
-        var sa_b: [12]u8 = undefined;
-        var sb_b: [12]u8 = undefined;
-        try w.print("SSBOND {d: >3} CYS {c} {s: >4}    CYS {c} {s: >4}                          1555   1555 {d: >5.2}\n", .{
-            i + 1, ca, fmtSeqId(&sa_b, ss.seq_a), cb, fmtSeqId(&sb_b, ss.seq_b), ss.dist,
+        var sa_b: [8]u8 = undefined;
+        var sb_b: [8]u8 = undefined;
+        try w.print("SSBOND {d: >3} CYS {c} {s}    CYS {c} {s}                          1555   1555 {d: >5.2}\n", .{
+            i + 1, ca, fmtHybrid36(&sa_b, ss.seq_a, 4), cb, fmtHybrid36(&sb_b, ss.seq_b, 4), ss.dist,
         });
+    }
+
+    // Pre-index added hydrogens per residue_idx for O(R + H) output!
+    const n_res = mdl.residues.items.len;
+    const n_added = if (mdl.original_atom_count < mdl.atoms.items.len) mdl.atoms.items.len - mdl.original_atom_count else 0;
+    const added_h_counts = try std.heap.page_allocator.alloc(usize, n_res);
+    defer std.heap.page_allocator.free(added_h_counts);
+    @memset(added_h_counts, 0);
+    if (n_added > 0) {
+        for (mdl.atoms.items[mdl.original_atom_count..]) |a| {
+            if (a.residue_idx < n_res) added_h_counts[a.residue_idx] += 1;
+        }
+    }
+    const added_h_offsets = try std.heap.page_allocator.alloc(usize, n_res + 1);
+    defer std.heap.page_allocator.free(added_h_offsets);
+    added_h_offsets[0] = 0;
+    for (0..n_res) |ri| added_h_offsets[ri + 1] = added_h_offsets[ri] + added_h_counts[ri];
+    const added_h_idx = try std.heap.page_allocator.alloc(u32, n_added);
+    defer std.heap.page_allocator.free(added_h_idx);
+    if (n_added > 0) {
+        @memset(added_h_counts, 0);
+        for (mdl.atoms.items[mdl.original_atom_count..], mdl.original_atom_count..) |a, ai| {
+            if (a.residue_idx < n_res) {
+                const pos = added_h_offsets[a.residue_idx] + added_h_counts[a.residue_idx];
+                added_h_idx[pos] = @intCast(ai);
+                added_h_counts[a.residue_idx] += 1;
+            }
+        }
     }
 
     var serial: usize = 1;
@@ -239,31 +377,35 @@ pub fn writePdb(w: anytype, mdl: *const zhyd.model.Model, disulfides: []const Di
 
     for (mdl.residues.items, 0..) |res, ri| {
         const comp = res.compIdSlice();
-        const is_std = (templates.lookupTemplate(comp) != null);
+        const is_std = (res.entity_type == .polymer) or (templates.lookupTemplate(comp) != null);
         const rec_type: []const u8 = if (is_std) "ATOM  " else "HETATM";
         const ch = if (res.chain_idx < mdl.chains.items.len) &mdl.chains.items[res.chain_idx] else null;
         const cid_s = if (ch) |c| (if (c.authSlice().len > 0) c.authSlice() else c.labelSlice()) else "A";
-        const cid_ch: u8 = if (cid_s.len > 0) cid_s[0] else 'A';
+        const cid_ch: u8 = if (cid_s.len > 0 and cid_s[0] != ' ') cid_s[0] else 'A';
+        const ins_ch: u8 = if (res.ins_code == 0 or res.ins_code == ' ') ' ' else res.ins_code;
 
         if (prev_chain != null and prev_chain.? != res.chain_idx and prev_was_poly) {
-            try w.print("TER   {d: >5}\n", .{serial % 100000});
+            var tb: [8]u8 = undefined;
+            try w.print("TER   {s}\n", .{fmtHybrid36(&tb, @intCast(serial), 5)});
             serial += 1;
         }
         prev_chain = res.chain_idx;
         prev_was_poly = is_std;
 
         for (mdl.residueAtoms(res)) |a| {
-            try writePdbAtom(w, serial, rec_type, &a, comp, cid_ch, res.auth_seq_id);
+            try writePdbAtom(w, serial, rec_type, &a, comp, cid_ch, res.auth_seq_id, ins_ch);
             serial += 1;
         }
-        if (mdl.original_atom_count < mdl.atoms.items.len and !(res.entity_type == .water and res.atom_end - res.atom_start >= 3)) {
-            for (mdl.atoms.items[mdl.original_atom_count..]) |a| {
-                if (a.residue_idx == ri) {
-                    try writePdbAtom(w, serial, rec_type, &a, comp, cid_ch, res.auth_seq_id);
-                    serial += 1;
-                }
+        if (n_added > 0 and !(res.entity_type == .water and res.atom_end - res.atom_start >= 3)) {
+            for (added_h_idx[added_h_offsets[ri]..added_h_offsets[ri + 1]]) |ai| {
+                try writePdbAtom(w, serial, rec_type, &mdl.atoms.items[ai], comp, cid_ch, res.auth_seq_id, ins_ch);
+                serial += 1;
             }
         }
+    }
+    if (prev_was_poly) {
+        var tb: [8]u8 = undefined;
+        try w.print("TER   {s}\n", .{fmtHybrid36(&tb, @intCast(serial), 5)});
     }
     try w.writeAll("END\n");
 }
@@ -276,6 +418,7 @@ fn writePdbAtom(
     comp: []const u8,
     cid_ch: u8,
     seq_id: i32,
+    ins_ch: u8,
 ) !void {
     const aname = a.nameSlice();
     const elem = elementSymbol(a.element_type, aname);
@@ -286,14 +429,16 @@ fn writePdbAtom(
     } else if (aname.len > 0) {
         @memcpy(name_buf[1 .. 1 + aname.len], aname);
     }
-    var seq_buf: [12]u8 = undefined;
-    try w.print("{s}{d: >5} {s} {s: >3} {c}{s: >4}    {d: >8.3}{d: >8.3}{d: >8.3}{d: >6.2}{d: >6.2}          {s: >2}\n", .{
+    var ser_buf: [8]u8 = undefined;
+    var seq_buf: [8]u8 = undefined;
+    try w.print("{s}{s} {s} {s: >3} {c}{s}{c}   {d: >8.3}{d: >8.3}{d: >8.3}{d: >6.2}{d: >6.2}          {s: >2}\n", .{
         rec_type,
-        serial % 100000,
+        fmtHybrid36(&ser_buf, @intCast(serial), 5),
         name_buf,
         comp[0..@min(comp.len, 3)],
         cid_ch,
-        fmtSeqId(&seq_buf, seq_id),
+        fmtHybrid36(&seq_buf, seq_id, 4),
+        ins_ch,
         a.pos.x,
         a.pos.y,
         a.pos.z,
@@ -324,9 +469,16 @@ pub fn writeGro(w: anytype, mdl: *const zhyd.model.Model, box: solvent.BoxDimens
             mx[1] = @max(mx[1], y_nm);
             mx[2] = @max(mx[2], z_nm);
 
-            const rname: []const u8 = if (std.mem.eql(u8, comp, "HOH")) "SOL" else comp;
+            const is_wat = std.mem.eql(u8, comp, "HOH") or std.mem.eql(u8, comp, "WAT") or std.mem.eql(u8, comp, "SOL");
+            const rname: []const u8 = if (is_wat) "SOL" else comp;
             const rn = rname[0..@min(rname.len, 5)];
-            const an = a.nameSlice();
+            const an_raw = a.nameSlice();
+            const an = if (is_wat) blk: {
+                if (std.mem.eql(u8, an_raw, "O")) break :blk "OW";
+                if (std.mem.eql(u8, an_raw, "H1")) break :blk "HW1";
+                if (std.mem.eql(u8, an_raw, "H2")) break :blk "HW2";
+                break :blk an_raw;
+            } else an_raw;
             const an_tr = an[0..@min(an.len, 5)];
             try out_w.print("{d: >5}{s: <5}{s: >5}{d: >5}{d: >8.3}{d: >8.3}{d: >8.3}\n", .{
                 res_num % 100000,
@@ -340,19 +492,47 @@ pub fn writeGro(w: anytype, mdl: *const zhyd.model.Model, box: solvent.BoxDimens
         }
     }.emit;
 
+    // Pre-index added hydrogens per residue_idx for O(R + H) output!
+    const n_res = mdl.residues.items.len;
+    const n_added = if (mdl.original_atom_count < mdl.atoms.items.len) mdl.atoms.items.len - mdl.original_atom_count else 0;
+    const added_h_counts = try std.heap.page_allocator.alloc(usize, n_res);
+    defer std.heap.page_allocator.free(added_h_counts);
+    @memset(added_h_counts, 0);
+    if (n_added > 0) {
+        for (mdl.atoms.items[mdl.original_atom_count..]) |a| {
+            if (a.residue_idx < n_res) added_h_counts[a.residue_idx] += 1;
+        }
+    }
+    const added_h_offsets = try std.heap.page_allocator.alloc(usize, n_res + 1);
+    defer std.heap.page_allocator.free(added_h_offsets);
+    added_h_offsets[0] = 0;
+    for (0..n_res) |ri| added_h_offsets[ri + 1] = added_h_offsets[ri] + added_h_counts[ri];
+    const added_h_idx = try std.heap.page_allocator.alloc(u32, n_added);
+    defer std.heap.page_allocator.free(added_h_idx);
+    if (n_added > 0) {
+        @memset(added_h_counts, 0);
+        for (mdl.atoms.items[mdl.original_atom_count..], mdl.original_atom_count..) |a, ai| {
+            if (a.residue_idx < n_res) {
+                const pos = added_h_offsets[a.residue_idx] + added_h_counts[a.residue_idx];
+                added_h_idx[pos] = @intCast(ai);
+                added_h_counts[a.residue_idx] += 1;
+            }
+        }
+    }
+
+    var gro_res_num: usize = 1;
     for (mdl.residues.items, 0..) |res, ri| {
         const comp = res.compIdSlice();
-        const rnum: usize = if (res.auth_seq_id >= 0) @intCast(res.auth_seq_id) else ri + 1;
+        const rnum = gro_res_num;
+        gro_res_num += 1;
         for (mdl.residueAtoms(res)) |a| {
             try writeGroAtom(w, rnum, comp, &a, serial, &bmin, &bmax);
             serial += 1;
         }
-        if (mdl.original_atom_count < mdl.atoms.items.len and !(res.entity_type == .water and res.atom_end - res.atom_start >= 3)) {
-            for (mdl.atoms.items[mdl.original_atom_count..]) |a| {
-                if (a.residue_idx == ri) {
-                    try writeGroAtom(w, rnum, comp, &a, serial, &bmin, &bmax);
-                    serial += 1;
-                }
+        if (n_added > 0 and !(res.entity_type == .water and res.atom_end - res.atom_start >= 3)) {
+            for (added_h_idx[added_h_offsets[ri]..added_h_offsets[ri + 1]]) |ai| {
+                try writeGroAtom(w, rnum, comp, &mdl.atoms.items[ai], serial, &bmin, &bmax);
+                serial += 1;
             }
         }
     }

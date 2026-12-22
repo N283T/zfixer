@@ -176,12 +176,25 @@ pub fn main(init: std.process.Init) !void {
             cfg.replace_nonstandard = false;
         } else if (std.mem.eql(u8, a, "--mutate")) {
             const v = nextVal(args, &i, a);
-            var it = std.mem.splitScalar(u8, v, ':');
-            const ch = it.next() orelse fail("invalid --mutate '{s}' (want CHAIN:RESNUM:NEW3)", .{v});
-            const sq = it.next() orelse fail("invalid --mutate '{s}' (want CHAIN:RESNUM:NEW3)", .{v});
-            const nw = it.next() orelse fail("invalid --mutate '{s}' (want CHAIN:RESNUM:NEW3)", .{v});
-            const res_num = std.fmt.parseInt(i32, sq, 10) catch fail("invalid residue number in --mutate '{s}'", .{v});
-            try mut_list.append(arena, .{ .chain_id = ch, .res_seq = res_num, .new_comp = nw });
+            // Accept both CHAIN:RESNUM:NEW3 (e.g. A:42:VAL) and CHAIN:OLD-RESNUM-NEW3 (e.g. A:ALA-42-VAL)
+            if (std.mem.indexOfScalar(u8, v, ':')) |c1| {
+                const ch = v[0..c1];
+                const rest = v[c1 + 1 ..];
+                if (std.mem.indexOfScalar(u8, rest, ':')) |c2| {
+                    const sq = rest[0..c2];
+                    const nw = rest[c2 + 1 ..];
+                    const res_num = std.fmt.parseInt(i32, sq, 10) catch fail("invalid residue number in --mutate '{s}'", .{v});
+                    try mut_list.append(arena, .{ .chain_id = ch, .res_seq = res_num, .new_comp = nw });
+                } else {
+                    var dash_it = std.mem.splitScalar(u8, rest, '-');
+                    const _old = dash_it.next() orelse fail("invalid --mutate '{s}'", .{v});
+                    _ = _old;
+                    const sq = dash_it.next() orelse fail("invalid --mutate '{s}' (want CHAIN:RESNUM:NEW3 or CHAIN:OLD-RES-NEW)", .{v});
+                    const nw = dash_it.next() orelse fail("invalid --mutate '{s}' (want CHAIN:RESNUM:NEW3 or CHAIN:OLD-RES-NEW)", .{v});
+                    const res_num = std.fmt.parseInt(i32, sq, 10) catch fail("invalid residue number in --mutate '{s}'", .{v});
+                    try mut_list.append(arena, .{ .chain_id = ch, .res_seq = res_num, .new_comp = nw });
+                }
+            } else fail("invalid --mutate '{s}' (want CHAIN:RESNUM:NEW3 or CHAIN:OLD-RES-NEW)", .{v});
         } else if (std.mem.eql(u8, a, "--no-missing-residues")) {
             cfg.add_missing_residues = false;
         } else if (std.mem.eql(u8, a, "--include-terminal-loops")) {
@@ -219,6 +232,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--ph")) {
             const v = nextVal(args, &i, a);
             cfg.ph = std.fmt.parseFloat(f32, v) catch fail("invalid --ph '{s}'", .{v});
+            if (!std.math.isFinite(cfg.ph) or cfg.ph < 0.0 or cfg.ph > 14.0) fail("--ph must be finite in [0, 14]", .{});
         } else if (std.mem.eql(u8, a, "--no-pka")) {
             cfg.use_pka = false;
         } else if (std.mem.eql(u8, a, "--no-opt")) {
@@ -232,9 +246,11 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--box-padding")) {
             const v = nextVal(args, &i, a);
             cfg.solvent_cfg.padding = std.fmt.parseFloat(f64, v) catch fail("invalid --box-padding '{s}'", .{v});
+            if (!std.math.isFinite(cfg.solvent_cfg.padding) or cfg.solvent_cfg.padding < 0.0) fail("--box-padding must be finite and >= 0", .{});
         } else if (std.mem.eql(u8, a, "--ionic-strength")) {
             const v = nextVal(args, &i, a);
             cfg.solvent_cfg.ionic_strength = std.fmt.parseFloat(f64, v) catch fail("invalid --ionic-strength '{s}'", .{v});
+            if (!std.math.isFinite(cfg.solvent_cfg.ionic_strength) or cfg.solvent_cfg.ionic_strength < 0.0) fail("--ionic-strength must be finite and >= 0", .{});
         } else if (std.mem.eql(u8, a, "--pos-ion")) {
             cfg.solvent_cfg.positive_ion = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--neg-ion")) {
@@ -307,10 +323,6 @@ pub fn main(init: std.process.Init) !void {
             .quiet = cfg.quiet,
         }) catch |err| fail("batch failed: {s}", .{@errorName(err)});
         defer bsum.deinit();
-
-        if (json_path) |jp| {
-            try zfixer.batch.writeJsonSummary(io, jp, build_options.version, &bsum);
-        }
 
         if (!cfg.quiet) {
             std.debug.print("zfixer {s} batch: {d} files ({d} ok, {d} skipped, {d} failed) in {d:.1} ms ({d:.1} struct/s, {d} threads)\n", .{

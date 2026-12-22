@@ -117,7 +117,8 @@ pub fn parsePdbMetadata(allocator: Allocator, raw: []const u8) !FileMetadata {
                 try chains.append(allocator, a);
                 break :blk chains.items.len - 1;
             };
-            var tok_it = std.mem.tokenizeAny(u8, line[19..], " \t");
+            const seq_end_col = @min(line.len, 70);
+            var tok_it = std.mem.tokenizeAny(u8, line[19..seq_end_col], " \t");
             while (tok_it.next()) |tok| {
                 var rb: [4]u8 = @splat(' ');
                 const rl: usize = @min(tok.len, 4);
@@ -127,7 +128,8 @@ pub fn parsePdbMetadata(allocator: Allocator, raw: []const u8) !FileMetadata {
             }
         } else if (line.len >= 27 and std.mem.startsWith(u8, line, "MODRES")) {
             const mod_s = std.mem.trim(u8, line[12..15], " ");
-            const cid_s = std.mem.trim(u8, line[16..17], " ");
+            const cid_raw = line[16..17];
+            const cid_s: []const u8 = if (cid_raw[0] == ' ') " " else cid_raw;
             const seq_s = std.mem.trim(u8, line[18..22], " ");
             const std_s = std.mem.trim(u8, line[24..@min(line.len, 27)], " ");
             const seq_n = std.fmt.parseInt(i32, seq_s, 10) catch continue;
@@ -216,7 +218,24 @@ pub fn parseCifMetadata(allocator: Allocator, block: *const zhyd.cif.Block) !Fil
         }
     }
 
-    // Map struct_asym (label_asym_id -> entity_id) to ChainSeq entries
+    // Map struct_asym (label_asym_id -> entity_id) to ChainSeq entries.
+    // Also map label_asym_id -> auth_asym_id via _atom_site so PDB-auth chain lookups work cleanly.
+    var label_to_auth = std.StringHashMap([]const u8).init(allocator);
+    defer label_to_auth.deinit();
+    if (block.findLoop("_atom_site.label_asym_id")) |alp| {
+        const la_c = alp.findTag("_atom_site.label_asym_id");
+        const aa_c = alp.findTag("_atom_site.auth_asym_id");
+        if (la_c != null and aa_c != null) {
+            for (0..alp.length()) |r| {
+                const la = alp.val(r, la_c.?) orelse continue;
+                const aa = alp.val(r, aa_c.?) orelse continue;
+                if (!label_to_auth.contains(la)) {
+                    try label_to_auth.put(la, aa);
+                }
+            }
+        }
+    }
+
     var seqs_list: std.ArrayListUnmanaged(ChainSeq) = .empty;
     errdefer {
         for (seqs_list.items) |*s| s.deinit(allocator);
@@ -227,7 +246,8 @@ pub fn parseCifMetadata(allocator: Allocator, block: *const zhyd.cif.Block) !Fil
         const ent_c = lp.findTag("_struct_asym.entity_id");
         if (id_c != null and ent_c != null) {
             for (0..lp.length()) |r| {
-                const asym = lp.val(r, id_c.?) orelse continue;
+                const asym_lbl = lp.val(r, id_c.?) orelse continue;
+                const asym = label_to_auth.get(asym_lbl) orelse asym_lbl;
                 const eid = lp.val(r, ent_c.?) orelse continue;
                 for (ent_seqs.items) |*e| {
                     if (std.mem.eql(u8, e.ent_id, eid) and e.res.items.len > 0) {
@@ -244,19 +264,40 @@ pub fn parseCifMetadata(allocator: Allocator, block: *const zhyd.cif.Block) !Fil
                 }
             }
         }
+    } else if (block.findValue("_struct_asym.id")) |asym_lbl| {
+        if (block.findValue("_struct_asym.entity_id")) |eid| {
+            const asym = label_to_auth.get(asym_lbl) orelse asym_lbl;
+            for (ent_seqs.items) |*e| {
+                if (std.mem.eql(u8, e.ent_id, eid) and e.res.items.len > 0) {
+                    var cs = ChainSeq{
+                        .residues = try allocator.dupe([4]u8, e.res.items),
+                        .res_lens = try allocator.dupe(u8, e.lens.items),
+                    };
+                    const cl = @min(asym.len, 8);
+                    @memcpy(cs.chain_id[0..cl], asym[0..cl]);
+                    cs.chain_id_len = @intCast(cl);
+                    try seqs_list.append(allocator, cs);
+                    break;
+                }
+            }
+        }
     }
 
     // Parse _pdbx_struct_mod_residue if present
     var mods: std.ArrayListUnmanaged(ModResRecord) = .empty;
     errdefer mods.deinit(allocator);
     if (block.findLoop("_pdbx_struct_mod_residue.label_comp_id")) |lp| {
-        const ch_c = lp.findTag("_pdbx_struct_mod_residue.label_asym_id") orelse lp.findTag("_pdbx_struct_mod_residue.auth_asym_id");
+        const ch_c = lp.findTag("_pdbx_struct_mod_residue.auth_asym_id") orelse lp.findTag("_pdbx_struct_mod_residue.label_asym_id");
         const seq_c = lp.findTag("_pdbx_struct_mod_residue.auth_seq_id") orelse lp.findTag("_pdbx_struct_mod_residue.label_seq_id");
         const mod_c = lp.findTag("_pdbx_struct_mod_residue.label_comp_id");
         const par_c = lp.findTag("_pdbx_struct_mod_residue.parent_comp_id");
         if (ch_c != null and seq_c != null and mod_c != null and par_c != null) {
             for (0..lp.length()) |r| {
-                const ch = lp.val(r, ch_c.?) orelse continue;
+                const ch_raw = lp.val(r, ch_c.?) orelse continue;
+                const ch = if (lp.findTag("_pdbx_struct_mod_residue.auth_asym_id") == null)
+                    (label_to_auth.get(ch_raw) orelse ch_raw)
+                else
+                    ch_raw;
                 const sq = lp.val(r, seq_c.?) orelse continue;
                 const md = lp.val(r, mod_c.?) orelse continue;
                 const pr = lp.val(r, par_c.?) orelse continue;
@@ -302,7 +343,7 @@ pub fn findMissingSpans(
 ) ![]MissingSpan {
     const N = seq.residues.len;
     const M = obs_names.len;
-    if (N == 0 or M == 0 or M >= N) return try allocator.alloc(MissingSpan, 0);
+    if (N == 0 or M == 0) return try allocator.alloc(MissingSpan, 0);
 
     // Semi-global 3-state Gotoh affine-gap DP:
     //   match = +8, mismatch = -6, internal gap_open = -10, gap_ext = -1

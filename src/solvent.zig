@@ -60,49 +60,73 @@ pub fn estimateSoluteCharge(mdl: *const zhyd.model.Model) i32 {
                         std.mem.eql(u8, comp, "NI") or std.mem.eql(u8, comp, "CU"))
                     {
                         charge += 2;
-                    } else if (std.mem.eql(u8, comp, "NA") or std.mem.eql(u8, comp, "K") or std.mem.eql(u8, comp, "LI")) {
+                    } else if (std.mem.eql(u8, comp, "NA") or std.mem.eql(u8, comp, "K") or
+                        std.mem.eql(u8, comp, "LI") or std.mem.eql(u8, comp, "CS") or
+                        std.mem.eql(u8, comp, "RB"))
+                    {
                         charge += 1;
-                    } else if (std.mem.eql(u8, comp, "CL") or std.mem.eql(u8, comp, "BR") or std.mem.eql(u8, comp, "I")) {
+                    } else if (std.mem.eql(u8, comp, "CL") or std.mem.eql(u8, comp, "BR") or
+                        std.mem.eql(u8, comp, "I") or std.mem.eql(u8, comp, "F"))
+                    {
                         charge -= 1;
                     }
                 }
                 continue;
             };
+            // Nucleic acid phosphate backbone charge: -1 per internal/5'-P nucleotide (-2 if terminal OP3 present)
+            if (tmpl.is_nucleic) {
+                var has_p = false;
+                var has_op3 = false;
+                for (mdl.residueAtoms(res)) |a| {
+                    const nm = a.nameSlice();
+                    if (std.mem.eql(u8, nm, "P")) has_p = true;
+                    if (std.mem.eql(u8, nm, "OP3")) has_op3 = true;
+                }
+                if (has_p) {
+                    charge -= if (has_op3) @as(i32, 2) else @as(i32, 1);
+                }
+                continue;
+            }
             if (!tmpl.is_protein) continue;
+            if (std.mem.eql(u8, comp, "ACE") or std.mem.eql(u8, comp, "NME")) continue;
             if (first_prot == null) first_prot = ri;
             last_prot = ri;
             // Count specific ionizable protons placed on this residue by zhyd
-            var has_hd2 = false;
-            var has_he2 = false;
             var has_hd1 = false;
+            var has_hd2 = false;
+            var has_he1 = false;
+            var has_he2 = false;
             var has_hz3 = false;
             var has_hg = false;
+            var has_hh = false;
             var h_on_n: u32 = 0;
 
             const scanAtom = struct {
-                fn check(a: zhyd.model.Atom, hd2: *bool, he2: *bool, hd1: *bool, hz3: *bool, hg: *bool, hn: *u32) void {
+                fn check(a: zhyd.model.Atom, hd1: *bool, hd2: *bool, he1: *bool, he2: *bool, hz3: *bool, hg: *bool, hh: *bool, hn: *u32) void {
                     if (!a.is_hydrogen) return;
                     const nm = a.nameSlice();
-                    if (std.mem.eql(u8, nm, "HD2")) hd2.* = true;
-                    if (std.mem.eql(u8, nm, "HE2")) he2.* = true;
                     if (std.mem.eql(u8, nm, "HD1")) hd1.* = true;
+                    if (std.mem.eql(u8, nm, "HD2")) hd2.* = true;
+                    if (std.mem.eql(u8, nm, "HE1")) he1.* = true;
+                    if (std.mem.eql(u8, nm, "HE2")) he2.* = true;
                     if (std.mem.eql(u8, nm, "HZ3")) hz3.* = true;
                     if (std.mem.eql(u8, nm, "HG")) hg.* = true;
+                    if (std.mem.eql(u8, nm, "HH")) hh.* = true;
                     if (std.mem.eql(u8, nm, "H1") or std.mem.eql(u8, nm, "H2") or std.mem.eql(u8, nm, "H3")) hn.* += 1;
                 }
             }.check;
 
-            for (mdl.residueAtoms(res)) |a| scanAtom(a, &has_hd2, &has_he2, &has_hd1, &has_hz3, &has_hg, &h_on_n);
+            for (mdl.residueAtoms(res)) |a| scanAtom(a, &has_hd1, &has_hd2, &has_he1, &has_he2, &has_hz3, &has_hg, &has_hh, &h_on_n);
             if (mdl.original_atom_count < mdl.atoms.items.len) {
                 for (mdl.atoms.items[mdl.original_atom_count..]) |a| {
-                    if (a.residue_idx == ri) scanAtom(a, &has_hd2, &has_he2, &has_hd1, &has_hz3, &has_hg, &h_on_n);
+                    if (a.residue_idx == ri) scanAtom(a, &has_hd1, &has_hd2, &has_he1, &has_he2, &has_hz3, &has_hg, &has_hh, &h_on_n);
                 }
             }
 
             if (std.mem.eql(u8, comp, "ASP")) {
-                if (!has_hd2) charge -= 1;
+                if (!has_hd1 and !has_hd2) charge -= 1;
             } else if (std.mem.eql(u8, comp, "GLU")) {
-                if (!has_he2) charge -= 1;
+                if (!has_he1 and !has_he2) charge -= 1;
             } else if (std.mem.eql(u8, comp, "LYS")) {
                 // Default LYS is +1 (HZ1, HZ2, HZ3) unless deprotonated
                 if (has_hz3 or mdl.original_atom_count == mdl.atoms.items.len) charge += 1;
@@ -110,26 +134,49 @@ pub fn estimateSoluteCharge(mdl: *const zhyd.model.Model) i32 {
                 charge += 1;
             } else if (std.mem.eql(u8, comp, "HIS")) {
                 if (has_hd1 and has_he2) charge += 1;
+            } else if (std.mem.eql(u8, comp, "CYS")) {
+                // Only free (non-disulfide) deprotonated CYS thiolate carries -1
+                var is_ss = false;
+                if (mdl.findAtomInResidue(res, "SG")) |sgi| {
+                    if (mdl.atoms.items[sgi].flags.bonded_inter_residue) is_ss = true;
+                }
+                if (!is_ss and !has_hg and mdl.original_atom_count < mdl.atoms.items.len) charge -= 1;
+            } else if (std.mem.eql(u8, comp, "TYR")) {
+                if (!has_hh and mdl.original_atom_count < mdl.atoms.items.len) charge -= 1;
             }
         }
-        // N-terminus (+1) and C-terminus (-1) cancel for complete polypeptide chains,
-        // unless OXT is missing or only one terminus exists (still +1 - 1 = 0 for standard chains).
+        // Real N/C-terminal charges: capped chains (ACE / NME) are neutral on the capped end.
         if (first_prot != null and last_prot != null) {
-            charge += 1; // N-term NH3+
-            charge -= 1; // C-term COO-
+            const first_capped = (ch.residue_start < ch.residue_end and std.mem.eql(u8, mdl.residues.items[ch.residue_start].compIdSlice(), "ACE"));
+            const last_capped = (ch.residue_end > ch.residue_start and std.mem.eql(u8, mdl.residues.items[ch.residue_end - 1].compIdSlice(), "NME"));
+            if (!first_capped) charge += 1; // N-term NH3+
+            if (!last_capped) charge -= 1; // C-term COO-
         }
     }
     return charge;
 }
 
-fn ionAtomType(name: []const u8) zhyd.element.AtomType {
+fn ionAtomType(name: []const u8) !zhyd.element.AtomType {
     if (std.ascii.eqlIgnoreCase(name, "NA")) return .Na;
     if (std.ascii.eqlIgnoreCase(name, "K")) return .K;
     if (std.ascii.eqlIgnoreCase(name, "LI")) return .Li;
+    if (std.ascii.eqlIgnoreCase(name, "CS")) return .Cs;
+    if (std.ascii.eqlIgnoreCase(name, "RB")) return .Rb;
     if (std.ascii.eqlIgnoreCase(name, "CL")) return .Cl;
     if (std.ascii.eqlIgnoreCase(name, "BR")) return .Br;
     if (std.ascii.eqlIgnoreCase(name, "I")) return .I;
-    return .Na;
+    if (std.ascii.eqlIgnoreCase(name, "F")) return .F;
+    return error.InvalidIonName;
+}
+
+inline fn pbcDistSq(a: geom.Vec3, b: geom.Vec3, lx: f64, ly: f64, lz: f64) f64 {
+    var dx = a[0] - b[0];
+    var dy = a[1] - b[1];
+    var dz = a[2] - b[2];
+    if (dx > 0.5 * lx) dx -= lx else if (dx < -0.5 * lx) dx += lx;
+    if (dy > 0.5 * ly) dy -= ly else if (dy < -0.5 * ly) dy += ly;
+    if (dz > 0.5 * lz) dz -= lz else if (dz < -0.5 * lz) dz += lz;
+    return dx * dx + dy * dy + dz * dz;
 }
 
 fn randomRot(rng: std.Random) geom.Mat3 {
@@ -191,58 +238,62 @@ pub fn addSolvent(allocator: Allocator, mdl: *zhyd.model.Model, cfg: SolventConf
 
     rep.box = .{ .lx = lx, .ly = ly, .lz = lz, .valid = true };
 
-    // 2. Build 3D spatial hash grid (3.0 A cells) over solute heavy atoms for O(1) clash checks
-    const cell_sz: f64 = 3.0;
-    const nx_g: usize = @max(@as(usize, @intFromFloat(@ceil(lx / cell_sz))), 1);
-    const ny_g: usize = @max(@as(usize, @intFromFloat(@ceil(ly / cell_sz))), 1);
-    const nz_g: usize = @max(@as(usize, @intFromFloat(@ceil(lz / cell_sz))), 1);
-    const n_cells = nx_g * ny_g * nz_g;
+    // Validate ion types up front before mutating model coordinates
+    const pos_type = try ionAtomType(cfg.positive_ion);
+    const neg_type = try ionAtomType(cfg.negative_ion);
 
-    const cells = try allocator.alloc(std.ArrayListUnmanaged(geom.Vec3), n_cells);
+    // 2. Build sparse 3D spatial hash map (3.0 A cells) over solute atoms (heavy + H) for O(N) clash checks
+    const cell_sz: f64 = 3.0;
+    const CellKey = struct { cx: i32, cy: i32, cz: i32 };
+    const SoluteEntry = struct { pos: geom.Vec3, is_h: bool };
+    var cell_map = std.AutoHashMap(CellKey, std.ArrayListUnmanaged(SoluteEntry)).init(allocator);
     defer {
-        for (cells) |*c| c.deinit(allocator);
-        allocator.free(cells);
+        var it = cell_map.valueIterator();
+        while (it.next()) |lst| lst.deinit(allocator);
+        cell_map.deinit();
     }
-    for (cells) |*c| c.* = .empty;
 
     for (mdl.atoms.items) |a| {
-        if (a.is_hydrogen) continue;
-        const gx: usize = @min(@as(usize, @intFromFloat(@max(0.0, @as(f64, a.pos.x) / cell_sz))), nx_g - 1);
-        const gy: usize = @min(@as(usize, @intFromFloat(@max(0.0, @as(f64, a.pos.y) / cell_sz))), ny_g - 1);
-        const gz: usize = @min(@as(usize, @intFromFloat(@max(0.0, @as(f64, a.pos.z) / cell_sz))), nz_g - 1);
-        try cells[(gx * ny_g + gy) * nz_g + gz].append(allocator, .{ a.pos.x, a.pos.y, a.pos.z });
+        const key = CellKey{
+            .cx = @intFromFloat(@floor(@as(f64, a.pos.x) / cell_sz)),
+            .cy = @intFromFloat(@floor(@as(f64, a.pos.y) / cell_sz)),
+            .cz = @intFromFloat(@floor(@as(f64, a.pos.z) / cell_sz)),
+        };
+        const gop = try cell_map.getOrPut(key);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try gop.value_ptr.append(allocator, .{ .pos = .{ a.pos.x, a.pos.y, a.pos.z }, .is_h = a.is_hydrogen });
     }
 
-    // Helper: minimum squared distance from point `p` to any solute heavy atom within radius `r_cut`
-    const minSoluteDistSq = struct {
-        fn query(p: geom.Vec3, g_cells: []const std.ArrayListUnmanaged(geom.Vec3), nx: usize, ny: usize, nz: usize, csz: f64, r_cells: i32) f64 {
+    // Helper: minimum squared distances from point `p` to solute heavy atoms and H atoms
+    const querySolute = struct {
+        fn run(p: geom.Vec3, map: *const std.AutoHashMap(CellKey, std.ArrayListUnmanaged(SoluteEntry)), csz: f64, r_cells: i32) struct { heavy_d2: f64, h_d2: f64 } {
             const gx: i32 = @intFromFloat(@floor(p[0] / csz));
             const gy: i32 = @intFromFloat(@floor(p[1] / csz));
             const gz: i32 = @intFromFloat(@floor(p[2] / csz));
-            var best: f64 = std.math.inf(f64);
+            var best_hvy: f64 = std.math.inf(f64);
+            var best_h: f64 = std.math.inf(f64);
             var dx: i32 = -r_cells;
             while (dx <= r_cells) : (dx += 1) {
-                const cx = gx + dx;
-                if (cx < 0 or cx >= @as(i32, @intCast(nx))) continue;
                 var dy: i32 = -r_cells;
                 while (dy <= r_cells) : (dy += 1) {
-                    const cy = gy + dy;
-                    if (cy < 0 or cy >= @as(i32, @intCast(ny))) continue;
                     var dz: i32 = -r_cells;
                     while (dz <= r_cells) : (dz += 1) {
-                        const cz = gz + dz;
-                        if (cz < 0 or cz >= @as(i32, @intCast(nz))) continue;
-                        const cidx = (@as(usize, @intCast(cx)) * ny + @as(usize, @intCast(cy))) * nz + @as(usize, @intCast(cz));
-                        for (g_cells[cidx].items) |sp| {
-                            const d2 = geom.distSq(p, sp);
-                            if (d2 < best) best = d2;
+                        if (map.get(.{ .cx = gx + dx, .cy = gy + dy, .cz = gz + dz })) |lst| {
+                            for (lst.items) |sp| {
+                                const d2 = geom.distSq(p, sp.pos);
+                                if (sp.is_h) {
+                                    if (d2 < best_h) best_h = d2;
+                                } else {
+                                    if (d2 < best_hvy) best_hvy = d2;
+                                }
+                            }
                         }
                     }
                 }
             }
-            return best;
+            return .{ .heavy_d2 = best_hvy, .h_d2 = best_h };
         }
-    }.query;
+    }.run;
 
     // 3. Tile TIP3P waters at exact 0.997 g/cm^3 density (lattice spacing = 3.104 A -> 29.9 A^3/water)
     const spacing: f64 = 3.104;
@@ -258,6 +309,7 @@ pub fn addSolvent(allocator: Allocator, mdl: *zhyd.model.Model, cfg: SolventConf
     defer waters.deinit(allocator);
 
     const overlap_cut_sq: f64 = 2.4 * 2.4;
+    const h_overlap_cut_sq: f64 = 1.8 * 1.8;
     const ion_solute_cut_sq: f64 = 5.0 * 5.0;
 
     for (0..wx_n) |ix| {
@@ -267,25 +319,18 @@ pub fn addSolvent(allocator: Allocator, mdl: *zhyd.model.Model, cfg: SolventConf
                 const py = (@as(f64, @floatFromInt(iy)) + 0.5) * dy_w;
                 const pz = (@as(f64, @floatFromInt(iz)) + 0.5) * dz_w;
                 const p = geom.Vec3{ px, py, pz };
-                const d2 = minSoluteDistSq(p, cells, nx_g, ny_g, nz_g, cell_sz, 2);
-                if (d2 < overlap_cut_sq) continue;
-                try waters.append(allocator, .{ .pos = p, .far_from_solute = (d2 >= ion_solute_cut_sq) });
+                const qr = querySolute(p, &cell_map, cell_sz, 2);
+                if (qr.heavy_d2 < overlap_cut_sq or qr.h_d2 < h_overlap_cut_sq) continue;
+                try waters.append(allocator, .{ .pos = p, .far_from_solute = (qr.heavy_d2 >= ion_solute_cut_sq) });
             }
         }
     }
 
-    // 4. Compute ion counts: neutralizing counter-ions + physiological salt pairs
-    // N_salt = ionic_strength [mol/L] * V [A^3 * 1e-27 L/A^3] * N_A [6.02214e23 /mol]
-    const vol_a3 = lx * ly * lz;
-    const n_salt_f = @max(0.0, cfg.ionic_strength) * vol_a3 * 6.02214076e-4;
-    const n_salt: u32 = @intFromFloat(@round(n_salt_f));
-    var n_pos: u32 = n_salt;
-    var n_neg: u32 = n_salt;
-    if (rep.solute_charge > 0) {
-        n_neg += @intCast(rep.solute_charge);
-    } else if (rep.solute_charge < 0) {
-        n_pos += @intCast(-rep.solute_charge);
-    }
+    // 4. Compute ion counts: neutralizing counter-ions FIRST, then matched (pos, neg) salt pairs
+    // based on surviving water count (waters * ionic_strength / 55.4 M, matching OpenMM PDBFixer!)
+    const n_neut_pos: usize = if (rep.solute_charge < 0) @intCast(-rep.solute_charge) else 0;
+    const n_neut_neg: usize = if (rep.solute_charge > 0) @intCast(rep.solute_charge) else 0;
+    const n_salt_target: usize = @intFromFloat(@round(@as(f64, @floatFromInt(waters.items.len)) * @max(0.0, cfg.ionic_strength) / 55.4));
 
     // Collect eligible bulk water indices for ion replacement
     var bulk_idx: std.ArrayListUnmanaged(usize) = .empty;
@@ -306,12 +351,14 @@ pub fn addSolvent(allocator: Allocator, mdl: *zhyd.model.Model, cfg: SolventConf
     defer neg_ion_pts.deinit(allocator);
 
     const min_ion_sep_sq: f64 = 4.0 * 4.0;
-    for (bulk_idx.items) |wi| {
-        if (pos_ion_pts.items.len >= n_pos and neg_ion_pts.items.len >= n_neg) break;
+    var bi: usize = 0;
+    // Pass 1: place neutralizing counter-ions
+    while (bi < bulk_idx.items.len and (pos_ion_pts.items.len < n_neut_pos or neg_ion_pts.items.len < n_neut_neg)) : (bi += 1) {
+        const wi = bulk_idx.items[bi];
         const p = waters.items[wi].pos;
         var too_close = false;
         for (ion_positions.items) |ip| {
-            if (geom.distSq(p, ip) < min_ion_sep_sq) {
+            if (pbcDistSq(p, ip, lx, ly, lz) < min_ion_sep_sq) {
                 too_close = true;
                 break;
             }
@@ -319,10 +366,42 @@ pub fn addSolvent(allocator: Allocator, mdl: *zhyd.model.Model, cfg: SolventConf
         if (too_close) continue;
         waters.items[wi].replaced = true;
         try ion_positions.append(allocator, p);
-        if (pos_ion_pts.items.len < n_pos) {
+        if (pos_ion_pts.items.len < n_neut_pos) {
             try pos_ion_pts.append(allocator, p);
         } else {
             try neg_ion_pts.append(allocator, p);
+        }
+    }
+    if (pos_ion_pts.items.len < n_neut_pos or neg_ion_pts.items.len < n_neut_neg) {
+        return error.InsufficientSpaceForNeutralization;
+    }
+
+    // Pass 2: place matched (pos, neg) salt pairs so net charge stays strictly zero
+    var pending_pos: ?usize = null;
+    var salt_placed: usize = 0;
+    while (bi < bulk_idx.items.len and salt_placed < n_salt_target) : (bi += 1) {
+        const wi = bulk_idx.items[bi];
+        const p = waters.items[wi].pos;
+        var too_close = false;
+        for (ion_positions.items) |ip| {
+            if (pbcDistSq(p, ip, lx, ly, lz) < min_ion_sep_sq) {
+                too_close = true;
+                break;
+            }
+        }
+        if (too_close) continue;
+        if (pending_pos == null) {
+            pending_pos = wi;
+            try ion_positions.append(allocator, p);
+        } else {
+            const pwi = pending_pos.?;
+            waters.items[pwi].replaced = true;
+            waters.items[wi].replaced = true;
+            try pos_ion_pts.append(allocator, waters.items[pwi].pos);
+            try neg_ion_pts.append(allocator, p);
+            try ion_positions.append(allocator, p);
+            pending_pos = null;
+            salt_placed += 1;
         }
     }
 
@@ -337,22 +416,24 @@ pub fn addSolvent(allocator: Allocator, mdl: *zhyd.model.Model, cfg: SolventConf
         mdl.atoms.items.len = mdl.original_atom_count;
     }
 
-    // Pick a fresh single-char chain ID for solvent that doesn't collide with existing chains
-    const candidate_cids = [_][]const u8{ "W", "Z", "Y", "X", "V", "U", "S", "T" };
-    var solv_cid: []const u8 = "W";
-    for (candidate_cids) |cand| {
+    // Pick a fresh single-char alphanumeric chain ID for solvent that doesn't collide with existing chains
+    const alnum_cids = "WZYXVUTSRQPONMLKJIHGFEDCBA0123456789abcdefghijklmnopqrstuvwxyz";
+    var solv_cid_buf: [1]u8 = .{'W'};
+    for (alnum_cids) |cc| {
+        const cand = [1]u8{cc};
         var used = false;
         for (mdl.chains.items) |ec| {
-            if (std.mem.eql(u8, ec.authSlice(), cand) or std.mem.eql(u8, ec.labelSlice(), cand)) {
+            if (std.mem.eql(u8, ec.authSlice(), &cand) or std.mem.eql(u8, ec.labelSlice(), &cand)) {
                 used = true;
                 break;
             }
         }
         if (!used) {
-            solv_cid = cand;
+            solv_cid_buf[0] = cc;
             break;
         }
     }
+    const solv_cid: []const u8 = &solv_cid_buf;
     var solv_chain = zhyd.model.Chain{
         .residue_start = @intCast(mdl.residues.items.len),
         .residue_end = @intCast(mdl.residues.items.len),
@@ -367,7 +448,6 @@ pub fn addSolvent(allocator: Allocator, mdl: *zhyd.model.Model, cfg: SolventConf
     var serial: u32 = @intCast(mdl.atoms.items.len + 1);
 
     // Append positive ions
-    const pos_type = ionAtomType(cfg.positive_ion);
     for (pos_ion_pts.items) |p| {
         const res_idx: u32 = @intCast(mdl.residues.items.len);
         const astart: u32 = @intCast(mdl.atoms.items.len);
@@ -397,7 +477,6 @@ pub fn addSolvent(allocator: Allocator, mdl: *zhyd.model.Model, cfg: SolventConf
     }
 
     // Append negative ions
-    const neg_type = ionAtomType(cfg.negative_ion);
     for (neg_ion_pts.items) |p| {
         const res_idx: u32 = @intCast(mdl.residues.items.len);
         const astart: u32 = @intCast(mdl.atoms.items.len);

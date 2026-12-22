@@ -41,12 +41,14 @@ pub const BatchConfig = struct {
 };
 
 pub const FileStatus = enum {
+    not_run,
     ok,
     skipped,
     err,
 
     pub fn asStr(self: FileStatus) []const u8 {
         return switch (self) {
+            .not_run => "not_run",
             .ok => "ok",
             .skipped => "skipped",
             .err => "error",
@@ -57,7 +59,7 @@ pub const FileStatus = enum {
 pub const FileSummary = struct {
     input_path: []const u8 = "",
     output_path: ?[]const u8 = null,
-    status: FileStatus = .err,
+    status: FileStatus = .not_run,
     error_name: ?[]const u8 = null,
     elapsed_ms: f64 = 0.0,
     altlocs_removed: u32 = 0,
@@ -213,9 +215,16 @@ pub fn collectInputFiles(
                 while (lines.next()) |line_raw| {
                     const line = std.mem.trim(u8, line_raw, " \t\r");
                     if (line.len == 0 or line[0] == '#') continue;
-                    // For CSV/TSV manifests, take first column
+                    // For CSV/TSV manifests, parse first column respecting quotes
                     var col = line;
-                    if (std.mem.indexOfAny(u8, line, ",\t")) |sep| {
+                    if (line[0] == '"' or line[0] == '\'') {
+                        const q = line[0];
+                        if (std.mem.indexOfScalarPos(u8, line, 1, q)) |end_q| {
+                            col = line[1..end_q];
+                        } else {
+                            col = std.mem.trim(u8, line, "\"'");
+                        }
+                    } else if (std.mem.indexOfAny(u8, line, ",\t")) |sep| {
                         col = std.mem.trim(u8, line[0..sep], " \"'");
                     } else {
                         col = std.mem.trim(u8, col, "\"'");
@@ -258,25 +267,36 @@ fn processOne(
     allocator: Allocator,
     io: std.Io,
     in_path: []const u8,
+    out_rel_name: ?[]const u8,
     cfg: *const BatchConfig,
     worker_fix_cfg: fixer.FixConfig,
 ) FileSummary {
     const t0 = std.Io.Clock.awake.now(io);
-    var fs = FileSummary{ .input_path = in_path };
+    var fs = FileSummary{ .input_path = in_path, .status = .err };
 
     var out_path_owned: ?[]const u8 = null;
     if (cfg.write_outputs) {
         const stem = stemOfStructure(in_path);
-        const fname = std.fmt.allocPrint(allocator, "{s}.{s}", .{ stem, cfg.out_format.ext() }) catch |err| {
-            fs.error_name = @errorName(err);
-            return fs;
-        };
-        defer allocator.free(fname);
-        out_path_owned = std.fs.path.join(allocator, &.{ cfg.out_dir, fname }) catch |err| {
+        const owned_fallback = if (out_rel_name == null)
+            std.fmt.allocPrint(allocator, "{s}.{s}", .{ stem, cfg.out_format.ext() }) catch |err| {
+                fs.error_name = @errorName(err);
+                return fs;
+            }
+        else
+            null;
+        defer if (owned_fallback) |f| allocator.free(f);
+        const rel = out_rel_name orelse owned_fallback.?;
+        out_path_owned = std.fs.path.join(allocator, &.{ cfg.out_dir, rel }) catch |err| {
             fs.error_name = @errorName(err);
             return fs;
         };
         fs.output_path = out_path_owned;
+
+        if (std.fs.path.dirname(out_path_owned.?)) |parent| {
+            if (parent.len > 0) {
+                std.Io.Dir.cwd().createDirPath(io, parent) catch {};
+            }
+        }
 
         if (cfg.skip_existing) {
             if (std.Io.Dir.cwd().access(io, out_path_owned.?, .{})) |_| {
@@ -306,7 +326,23 @@ fn processOne(
     defer res.report.deinit();
 
     if (out_path_owned) |op| {
-        writer.writeStructure(io, op, &res.model, res.report.disulfides, res.report.solvent.box) catch |err| {
+        // Atomic write via temp file + rename to prevent partial/corrupted files on crash or interrupt
+        const tmp_op = std.fmt.allocPrint(allocator, "{s}.tmp.{d}", .{ op, @intFromPtr(&res) }) catch |err| {
+            fs.status = .err;
+            fs.error_name = @errorName(err);
+            fs.elapsed_ms = elapsedMs(t0, std.Io.Clock.awake.now(io));
+            return fs;
+        };
+        defer allocator.free(tmp_op);
+        writer.writeStructure(io, tmp_op, &res.model, res.report.disulfides, res.report.solvent.box) catch |err| {
+            std.Io.Dir.cwd().deleteFile(io, tmp_op) catch {};
+            fs.status = .err;
+            fs.error_name = @errorName(err);
+            fs.elapsed_ms = elapsedMs(t0, std.Io.Clock.awake.now(io));
+            return fs;
+        };
+        std.Io.Dir.cwd().rename(tmp_op, std.Io.Dir.cwd(), op, io) catch |err| {
+            std.Io.Dir.cwd().deleteFile(io, tmp_op) catch {};
             fs.status = .err;
             fs.error_name = @errorName(err);
             fs.elapsed_ms = elapsedMs(t0, std.Io.Clock.awake.now(io));
@@ -350,6 +386,7 @@ const WorkerCtx = struct {
     allocator: Allocator,
     io: std.Io,
     files: []const []const u8,
+    out_names: []const []const u8,
     dispatch_order: []const usize,
     results: []FileSummary,
     cfg: *const BatchConfig,
@@ -368,7 +405,8 @@ fn workerFn(ctx: *WorkerCtx) void {
         if (job_i >= ctx.dispatch_order.len) break;
         const idx = ctx.dispatch_order[job_i];
 
-        const fs = processOne(ctx.allocator, ctx.io, ctx.files[idx], ctx.cfg, ctx.worker_fix_cfg);
+        const rel: ?[]const u8 = if (idx < ctx.out_names.len) ctx.out_names[idx] else null;
+        const fs = processOne(ctx.allocator, ctx.io, ctx.files[idx], rel, ctx.cfg, ctx.worker_fix_cfg);
         ctx.results[idx] = fs;
         if (fs.status == .err) {
             _ = ctx.err_count.fetchAdd(1, .monotonic);
@@ -399,8 +437,38 @@ pub fn runBatch(allocator: Allocator, io: std.Io, cfg: BatchConfig) !BatchSummar
     }
 
     const results = try allocator.alloc(FileSummary, files.len);
-    errdefer allocator.free(results);
-    for (results, files) |*r, f| r.* = .{ .input_path = f };
+    errdefer {
+        for (results) |r| {
+            if (r.output_path) |op| allocator.free(op);
+        }
+        allocator.free(results);
+    }
+    for (results, files) |*r, f| r.* = .{ .input_path = f, .status = .not_run };
+
+    // Build collision-free unique output filenames (prevent concurrent write race on --recursive or mixed .pdb/.cif stems!)
+    const out_names = try allocator.alloc([]const u8, files.len);
+    defer {
+        for (out_names) |on| if (on.len > 0) allocator.free(on);
+        allocator.free(out_names);
+    }
+    @memset(out_names, "");
+    {
+        var used = std.StringHashMap(u32).init(allocator);
+        defer used.deinit();
+        for (files, 0..) |f, i| {
+            const stem = stemOfStructure(f);
+            const base_name = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ stem, cfg.out_format.ext() });
+            if (used.getPtr(base_name)) |cnt| {
+                cnt.* += 1;
+                const dedup = try std.fmt.allocPrint(allocator, "{s}_{d}.{s}", .{ stem, cnt.*, cfg.out_format.ext() });
+                allocator.free(base_name);
+                out_names[i] = dedup;
+            } else {
+                try used.put(base_name, 1);
+                out_names[i] = base_name;
+            }
+        }
+    }
 
     // Resolve thread count: default to CPU count (or 1 when invoking GPU zfold --inpaint)
     const cpu_n: u32 = @intCast(std.Thread.getCpuCount() catch 4);
@@ -445,6 +513,7 @@ pub fn runBatch(allocator: Allocator, io: std.Io, cfg: BatchConfig) !BatchSummar
         .allocator = allocator,
         .io = io,
         .files = files,
+        .out_names = out_names,
         .dispatch_order = dispatch_order,
         .results = results,
         .cfg = &cfg,
@@ -462,11 +531,15 @@ pub fn runBatch(allocator: Allocator, io: std.Io, cfg: BatchConfig) !BatchSummar
         const workers = try allocator.alloc(?std.Thread, n_threads);
         defer allocator.free(workers);
         @memset(workers, null);
+        // Ensure spawned workers are aborted and joined if Thread.spawn fails mid-loop (fixes UAF!)
+        defer {
+            ctx.abort.store(true, .release);
+            for (workers) |w_opt| {
+                if (w_opt) |th| th.join();
+            }
+        }
         for (0..n_threads) |ti| {
             workers[ti] = try std.Thread.spawn(.{}, workerFn, .{&ctx});
-        }
-        for (workers) |w_opt| {
-            if (w_opt) |th| th.join();
         }
     }
 
@@ -496,13 +569,56 @@ pub fn runBatch(allocator: Allocator, io: std.Io, cfg: BatchConfig) !BatchSummar
             },
             .skipped => summary.n_skipped += 1,
             .err => summary.n_failed += 1,
+            .not_run => {},
         }
     }
 
     if (cfg.summary_csv) |csv_p| {
         try writeCsvSummary(io, csv_p, &summary);
     }
+    if (cfg.summary_json) |json_p| {
+        try writeJsonSummary(io, json_p, "0.1.0", &summary);
+    }
     return summary;
+}
+
+fn writeCsvEscaped(w: anytype, s: []const u8) !void {
+    try w.writeByte('"');
+    for (s) |c| {
+        if (c == '"') {
+            try w.writeAll("\"\"");
+        } else if (c == '\r' or c == '\n') {
+            try w.writeByte(' ');
+        } else {
+            try w.writeByte(c);
+        }
+    }
+    try w.writeByte('"');
+}
+
+fn writeJsonEscaped(w: anytype, s: []const u8) !void {
+    try w.writeByte('"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            else => {
+                if (c < 0x20) {
+                    try w.print("\\u{x:0>4}", .{c});
+                } else {
+                    try w.writeByte(c);
+                }
+            },
+        }
+    }
+    try w.writeByte('"');
+}
+
+fn finiteOrZero(v: f64) f64 {
+    return if (std.math.isFinite(v)) v else 0.0;
 }
 
 pub fn writeCsvSummary(io: std.Io, path: []const u8, s: *const BatchSummary) !void {
@@ -513,12 +629,15 @@ pub fn writeCsvSummary(io: std.Io, path: []const u8, s: *const BatchSummary) !vo
     const w = &fw.interface;
     try w.writeAll("input,output,status,error,elapsed_ms,altlocs_removed,nonstandard_replaced,heterogens_removed,loops_built,residues_added,heavy_atoms_added,oxt_added,disulfides,hydrogens_added,solvent_waters,pos_ions,neg_ions,solute_charge,ligands,pb_valid,final_chains,final_residues,final_atoms\n");
     for (s.results) |r| {
-        try w.print("\"{s}\",\"{s}\",{s},{s},{d:.2},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d}\n", .{
-            r.input_path,
-            r.output_path orelse "",
-            r.status.asStr(),
-            r.error_name orelse "",
-            r.elapsed_ms,
+        try writeCsvEscaped(w, r.input_path);
+        try w.writeByte(',');
+        try writeCsvEscaped(w, r.output_path orelse "");
+        try w.writeByte(',');
+        try w.writeAll(r.status.asStr());
+        try w.writeByte(',');
+        try writeCsvEscaped(w, r.error_name orelse "");
+        try w.print(",{d:.2},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d}\n", .{
+            finiteOrZero(r.elapsed_ms),
             r.altlocs_removed,
             r.nonstandard_replaced,
             r.heterogens_removed,
@@ -548,17 +667,18 @@ pub fn writeJsonSummary(io: std.Io, path: []const u8, version: []const u8, s: *c
     var buf: [32 * 1024]u8 = undefined;
     var fw = file.writerStreaming(io, &buf);
     const w = &fw.interface;
+    try w.writeAll("{\n  \"version\": ");
+    try writeJsonEscaped(w, version);
     try w.print(
-        "{{\n  \"version\": \"{s}\",\n  \"total_files\": {d},\n  \"ok\": {d},\n  \"skipped\": {d},\n  \"failed\": {d},\n  \"threads\": {d},\n  \"wall_ms\": {d:.2},\n  \"throughput_per_sec\": {d:.2},\n  \"total_atoms\": {d},\n  \"total_hydrogens\": {d},\n  \"total_loops\": {d},\n  \"total_residues_added\": {d},\n  \"total_solvent_waters\": {d},\n  \"total_ligands\": {d},\n  \"total_pb_valid\": {d},\n  \"files\": [\n",
+        ",\n  \"total_files\": {d},\n  \"ok\": {d},\n  \"skipped\": {d},\n  \"failed\": {d},\n  \"threads\": {d},\n  \"wall_ms\": {d:.2},\n  \"throughput_per_sec\": {d:.2},\n  \"total_atoms\": {d},\n  \"total_hydrogens\": {d},\n  \"total_loops\": {d},\n  \"total_residues_added\": {d},\n  \"total_solvent_waters\": {d},\n  \"total_ligands\": {d},\n  \"total_pb_valid\": {d},\n  \"files\": [\n",
         .{
-            version,
             s.files.len,
             s.n_ok,
             s.n_skipped,
             s.n_failed,
             s.threads_used,
-            s.wall_ms,
-            s.throughputPerSec(),
+            finiteOrZero(s.wall_ms),
+            finiteOrZero(s.throughputPerSec()),
             s.total_atoms,
             s.total_hydrogens,
             s.total_loops,
@@ -570,14 +690,18 @@ pub fn writeJsonSummary(io: std.Io, path: []const u8, version: []const u8, s: *c
     );
     for (s.results, 0..) |r, idx| {
         const comma: []const u8 = if (idx + 1 < s.results.len) "," else "";
+        try w.writeAll("    {\"input\": ");
+        try writeJsonEscaped(w, r.input_path);
+        try w.writeAll(", \"output\": ");
+        try writeJsonEscaped(w, r.output_path orelse "");
+        try w.writeAll(", \"status\": ");
+        try writeJsonEscaped(w, r.status.asStr());
+        try w.writeAll(", \"error\": ");
+        try writeJsonEscaped(w, r.error_name orelse "");
         try w.print(
-            "    {{\"input\": \"{s}\", \"output\": \"{s}\", \"status\": \"{s}\", \"error\": \"{s}\", \"elapsed_ms\": {d:.2}, \"loops\": {d}, \"hydrogens\": {d}, \"ligands\": {d}, \"pb_valid\": {d}, \"final_atoms\": {d}}}{s}\n",
+            ", \"elapsed_ms\": {d:.2}, \"loops\": {d}, \"hydrogens\": {d}, \"ligands\": {d}, \"pb_valid\": {d}, \"final_atoms\": {d}}}{s}\n",
             .{
-                r.input_path,
-                r.output_path orelse "",
-                r.status.asStr(),
-                r.error_name orelse "",
-                r.elapsed_ms,
+                finiteOrZero(r.elapsed_ms),
                 r.loops_built,
                 r.hydrogens_added,
                 r.n_ligands,

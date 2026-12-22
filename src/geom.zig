@@ -145,12 +145,18 @@ pub fn kabschRotation(H_in: Mat3) Mat3 {
         for (0..3) |r| Vs[r][c] = V[r][ord[c]];
     }
 
-    // U = H @ Vs @ diag(1/sig), handling rank-2 planar anchor cases cleanly
+    // U = H @ Vs @ diag(1/sig), handling rank-2 planar & rank-1 collinear anchor cases cleanly
     const HV = matMul(H_in, Vs);
     var U: Mat3 = eye3();
     for (0..2) |c| {
         const col = Vec3{ HV[0][c], HV[1][c], HV[2][c] };
-        const un = if (sig[c] > 1e-9) scale(col, 1.0 / sig[c]) else unit(col);
+        const un = if (sig[c] > 1e-9)
+            scale(col, 1.0 / sig[c])
+        else if (c == 1) blk: {
+            const u0_col = Vec3{ U[0][0], U[1][0], U[2][0] };
+            const ref = if (@abs(u0_col[2]) < 0.9) Vec3{ 0, 0, 1 } else Vec3{ 1, 0, 0 };
+            break :blk unit(cross(u0_col, ref));
+        } else unit(col);
         U[0][c] = un[0];
         U[1][c] = un[1];
         U[2][c] = un[2];
@@ -158,7 +164,12 @@ pub fn kabschRotation(H_in: Mat3) Mat3 {
     // Orthogonalize column 1 against column 0
     const col_u0 = Vec3{ U[0][0], U[1][0], U[2][0] };
     var col_u1 = Vec3{ U[0][1], U[1][1], U[2][1] };
-    col_u1 = unit(sub(col_u1, scale(col_u0, dot(col_u0, col_u1))));
+    col_u1 = sub(col_u1, scale(col_u0, dot(col_u0, col_u1)));
+    if (norm(col_u1) < 1e-9) {
+        const ref = if (@abs(col_u0[2]) < 0.9) Vec3{ 0, 0, 1 } else Vec3{ 1, 0, 0 };
+        col_u1 = cross(col_u0, ref);
+    }
+    col_u1 = unit(col_u1);
     U[0][1] = col_u1[0];
     U[1][1] = col_u1[1];
     U[2][1] = col_u1[2];
@@ -382,11 +393,73 @@ pub fn relaxAddedAtoms(
 
     const grad = try allocator.alloc(Vec3, N);
     defer allocator.free(grad);
+    const ref_pos = try allocator.alloc(Vec3, active.items.len);
+    defer allocator.free(ref_pos);
+    for (active.items, 0..) |ai, k| ref_pos[k] = coords[ai];
 
     const clash_d0: f64 = 2.6; // soft heavy-atom clash onset (Angstrom)
     const clash_d0_sq: f64 = clash_d0 * clash_d0;
+    const refresh_disp_sq: f64 = 1.7 * 1.7; // refresh Verlet list when max disp > (skin 6.0 - clash 2.6)/2 = 1.7 A
 
     for (0..max_iters) |iter| {
+        // Refresh Verlet neighbor list if any active atom moved > 1.7 A since last build
+        var need_refresh = false;
+        for (active.items, 0..) |ai, k| {
+            if (distSq(coords[ai], ref_pos[k]) > refresh_disp_sq) {
+                need_refresh = true;
+                break;
+            }
+        }
+        if (need_refresh) {
+            var it = cell_map.valueIterator();
+            while (it.next()) |lst| lst.items.len = 0;
+            bmin = Vec3{ std.math.inf(f64), std.math.inf(f64), std.math.inf(f64) };
+            for (coords) |p| {
+                bmin[0] = @min(bmin[0], p[0]);
+                bmin[1] = @min(bmin[1], p[1]);
+                bmin[2] = @min(bmin[2], p[2]);
+            }
+            for (coords, 0..) |p, idx| {
+                const key = CellCoord{
+                    .cx = @intFromFloat(@floor((p[0] - bmin[0]) / cell_sz)),
+                    .cy = @intFromFloat(@floor((p[1] - bmin[1]) / cell_sz)),
+                    .cz = @intFromFloat(@floor((p[2] - bmin[2]) / cell_sz)),
+                };
+                const gop = try cell_map.getOrPut(key);
+                if (!gop.found_existing) gop.value_ptr.* = .empty;
+                try gop.value_ptr.append(allocator, idx);
+            }
+            nbr_indices.items.len = 0;
+            for (active.items, 0..) |ai, k| {
+                ref_pos[k] = coords[ai];
+                nbr_starts[k] = nbr_indices.items.len;
+                const pa = coords[ai];
+                const gx: i32 = @intFromFloat(@floor((pa[0] - bmin[0]) / cell_sz));
+                const gy: i32 = @intFromFloat(@floor((pa[1] - bmin[1]) / cell_sz));
+                const gz: i32 = @intFromFloat(@floor((pa[2] - bmin[2]) / cell_sz));
+                var dx: i32 = -1;
+                while (dx <= 1) : (dx += 1) {
+                    var dy: i32 = -1;
+                    while (dy <= 1) : (dy += 1) {
+                        var dz: i32 = -1;
+                        while (dz <= 1) : (dz += 1) {
+                            if (cell_map.get(.{ .cx = gx + dx, .cy = gy + dy, .cz = gz + dz })) |lst| {
+                                for (lst.items) |j| {
+                                    if (j == ai) continue;
+                                    if (distSq(pa, coords[j]) >= skin_sq) continue;
+                                    const lo: u64 = @min(ai, j);
+                                    const hi: u64 = @max(ai, j);
+                                    if (bonded_pairs.contains((lo << 32) | hi)) continue;
+                                    try nbr_indices.append(allocator, j);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            nbr_starts[active.items.len] = nbr_indices.items.len;
+        }
+
         for (active.items) |ai| grad[ai] = .{ 0, 0, 0 };
 
         // 1. Covalent bond & 1,3 angle distance restraints

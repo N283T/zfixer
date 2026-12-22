@@ -119,6 +119,23 @@ fn atomicNumToAtomType(z: u8) zhyd.element.AtomType {
         34 => .Se,
         35 => .Br,
         53 => .I,
+        5 => .B,
+        14 => .Si,
+        33 => .As,
+        37 => .Rb,
+        38 => .Sr,
+        42 => .Mo,
+        47 => .Ag,
+        48 => .Cd,
+        50 => .Sn,
+        55 => .Cs,
+        56 => .Ba,
+        74 => .W,
+        78 => .Pt,
+        79 => .Au,
+        80 => .Hg,
+        82 => .Pb,
+        92 => .U,
         else => .C,
     };
 }
@@ -130,6 +147,8 @@ const WorkRes = struct {
     chain_id: [4]u8 = @splat(' '),
     chain_len: u8 = 0,
     seq_id: i32 = 0,
+    ins_code: u8 = ' ',
+    is_chain_break_before: bool = false,
     entity_type: zhyd.model.residue.EntityType = .unknown,
     atoms: std.ArrayListUnmanaged(zhyd.model.Atom) = .empty,
     /// Per-atom flag: true if newly synthesized (movable during CG relax); false if original experimental atom (frozen!).
@@ -238,7 +257,8 @@ pub fn fixBufferWithIo(
 
     for (parsed_model.residues.items) |res| {
         const ch = if (res.chain_idx < parsed_model.chains.items.len) &parsed_model.chains.items[res.chain_idx] else null;
-        const cid = if (ch) |c| (if (c.authSlice().len > 0) c.authSlice() else c.labelSlice()) else "A";
+        const raw_cid = if (ch) |c| (if (c.authSlice().len > 0) c.authSlice() else c.labelSlice()) else "A";
+        const cid = if (raw_cid.len == 0) "A" else raw_cid;
 
         // Chain filters
         if (cfg.keep_chains.len > 0) {
@@ -270,8 +290,11 @@ pub fn fixBufferWithIo(
 
         var wr = WorkRes{
             .seq_id = res.auth_seq_id,
+            .ins_code = if (res.ins_code == 0) ' ' else res.ins_code,
+            .is_chain_break_before = res.is_chain_break_before,
             .entity_type = res.entity_type,
         };
+        errdefer wr.deinit(allocator);
         wr.setComp(res.compIdSlice());
         wr.setChain(cid);
 
@@ -303,8 +326,9 @@ pub fn fixBufferWithIo(
         for (work.items) |*wr| {
             const cur_comp = wr.compSlice();
             if (templates.lookupTemplate(cur_comp) != null) continue;
-            const std_name = templates.lookupSubstitution(cur_comp) orelse
-                meta.findModResStd(wr.chainSlice(), wr.seq_id, cur_comp) orelse continue;
+            // Check MODRES before static lookupSubstitution so file-specific parent mappings win
+            const std_name = meta.findModResStd(wr.chainSlice(), wr.seq_id, cur_comp) orelse
+                templates.lookupSubstitution(cur_comp) orelse continue;
             const tmpl = templates.lookupTemplate(std_name) orelse continue;
 
             // Special atom renames (e.g. MSE SE -> MET SD)
@@ -319,7 +343,9 @@ pub fn fixBufferWithIo(
 
             // Keep only atoms belonging to the standard template (plus OXT); drop modification atoms (e.g. PO3 on SEP/TPO/PTR)
             var kept_a: std.ArrayListUnmanaged(zhyd.model.Atom) = .empty;
+            errdefer kept_a.deinit(allocator);
             var kept_n: std.ArrayListUnmanaged(bool) = .empty;
+            errdefer kept_n.deinit(allocator);
             for (wr.atoms.items, wr.is_new.items) |a, is_n| {
                 const an = a.nameSlice();
                 var in_tmpl = std.mem.eql(u8, an, "OXT");
@@ -368,20 +394,31 @@ pub fn fixBufferWithIo(
         }
     }
 
-    // 5. Apply user point mutations (keep backbone N/CA/C/O/OXT + CB if non-GLY; step 7 rebuilds new sidechain!)
+    // 5. Apply user point mutations (strict validation; keeps protein backbone or nucleic sugar-phosphate)
     for (cfg.mutations) |mut| {
-        const tmpl = templates.lookupTemplate(mut.new_comp) orelse continue;
+        const tmpl = templates.lookupTemplate(mut.new_comp) orelse return error.InvalidMutationResidue;
+        var matched = false;
         for (work.items) |*wr| {
             if (std.mem.eql(u8, wr.chainSlice(), mut.chain_id) and wr.seq_id == mut.res_seq) {
                 var kept_a: std.ArrayListUnmanaged(zhyd.model.Atom) = .empty;
+                errdefer kept_a.deinit(allocator);
                 var kept_n: std.ArrayListUnmanaged(bool) = .empty;
+                errdefer kept_n.deinit(allocator);
                 for (wr.atoms.items, wr.is_new.items) |a, is_n| {
                     const an = a.nameSlice();
-                    const keep_bb = std.mem.eql(u8, an, "N") or std.mem.eql(u8, an, "CA") or
-                        std.mem.eql(u8, an, "C") or std.mem.eql(u8, an, "O") or
-                        std.mem.eql(u8, an, "OXT") or
-                        (!std.mem.eql(u8, tmpl.comp_id, "GLY") and std.mem.eql(u8, an, "CB"));
-                    if (keep_bb) {
+                    const keep_atom = if (tmpl.is_protein)
+                        (std.mem.eql(u8, an, "N") or std.mem.eql(u8, an, "CA") or
+                            std.mem.eql(u8, an, "C") or std.mem.eql(u8, an, "O") or
+                            std.mem.eql(u8, an, "OXT") or
+                            (!std.mem.eql(u8, tmpl.comp_id, "GLY") and std.mem.eql(u8, an, "CB")))
+                    else
+                        (std.mem.eql(u8, an, "P") or std.mem.eql(u8, an, "OP1") or
+                            std.mem.eql(u8, an, "OP2") or std.mem.eql(u8, an, "O5'") or
+                            std.mem.eql(u8, an, "C5'") or std.mem.eql(u8, an, "C4'") or
+                            std.mem.eql(u8, an, "O4'") or std.mem.eql(u8, an, "C3'") or
+                            std.mem.eql(u8, an, "O3'") or std.mem.eql(u8, an, "C2'") or
+                            std.mem.eql(u8, an, "O2'") or std.mem.eql(u8, an, "C1'"));
+                    if (keep_atom) {
                         try kept_a.append(allocator, a);
                         try kept_n.append(allocator, is_n);
                     }
@@ -392,9 +429,11 @@ pub fn fixBufferWithIo(
                 wr.is_new = kept_n;
                 wr.setComp(tmpl.comp_id);
                 report.n_mutations_applied += 1;
+                matched = true;
                 break;
             }
         }
+        if (!matched) return error.MutationTargetNotFound;
     }
 
     // 6. Detect & build missing loops from SEQRES / _entity_poly_seq (geometric or neural zfold --inpaint)
@@ -402,6 +441,10 @@ pub fn fixBufferWithIo(
         if (cfg.loop_engine == .zfold) {
             const io = io_opt orelse return error.MissingIoForZfold;
             try inpaintLoopsWithZfold(allocator, io, &work, &meta, cfg, &report);
+            // Fall back to geometric builder for any nucleic chains with missing loops
+            if (hasNucleicChainMissingLoops(allocator, work.items, &meta, cfg)) {
+                try buildMissingLoops(allocator, &work, &meta, cfg, &report);
+            }
         } else {
             try buildMissingLoops(allocator, &work, &meta, cfg, &report);
         }
@@ -423,45 +466,80 @@ pub fn fixBufferWithIo(
 
     var ss_list: std.ArrayListUnmanaged(writer.DisulfideBond) = .empty;
     errdefer ss_list.deinit(allocator);
+    // Greedy unique disulfide pairing (shortest SG-SG first in [1.5, 2.5] A; skip metal-coordinated CYS)
     {
-        const CysSg = struct { res_idx: usize, atom_idx: u32, pos: geom.Vec3 };
+        const CysSg = struct { res_idx: usize, atom_idx: u32, pos: geom.Vec3, used: bool = false };
         var cys_sgs: std.ArrayListUnmanaged(CysSg) = .empty;
         defer cys_sgs.deinit(allocator);
+        // Collect metal atom positions to avoid falsely pairing zinc-finger / iron-sulfur cysteines
+        var metals: std.ArrayListUnmanaged(geom.Vec3) = .empty;
+        defer metals.deinit(allocator);
+        for (out_model.atoms.items) |a| {
+            if (a.element_type.info().flags.metallic) {
+                try metals.append(allocator, .{ a.pos.x, a.pos.y, a.pos.z });
+            }
+        }
         for (out_model.residues.items, 0..) |res, ri| {
             if (std.mem.eql(u8, res.compIdSlice(), "CYS")) {
                 if (out_model.findAtomInResidue(res, "SG")) |ai| {
                     const p = out_model.atoms.items[ai].pos;
-                    try cys_sgs.append(allocator, .{ .res_idx = ri, .atom_idx = ai, .pos = .{ p.x, p.y, p.z } });
+                    const pos = geom.Vec3{ p.x, p.y, p.z };
+                    var metal_coord = false;
+                    for (metals.items) |mp| {
+                        if (geom.dist(pos, mp) <= 2.8) {
+                            metal_coord = true;
+                            break;
+                        }
+                    }
+                    if (!metal_coord) {
+                        try cys_sgs.append(allocator, .{ .res_idx = ri, .atom_idx = ai, .pos = pos });
+                    }
                 }
             }
         }
+        const Cand = struct { i: usize, j: usize, d: f64 };
+        var cands: std.ArrayListUnmanaged(Cand) = .empty;
+        defer cands.deinit(allocator);
         for (0..cys_sgs.items.len) |i| {
             for (i + 1..cys_sgs.items.len) |j| {
                 const d = geom.dist(cys_sgs.items[i].pos, cys_sgs.items[j].pos);
                 if (d >= 1.5 and d <= 2.5) {
-                    const ra = out_model.residues.items[cys_sgs.items[i].res_idx];
-                    const rb = out_model.residues.items[cys_sgs.items[j].res_idx];
-                    var sb = writer.DisulfideBond{
-                        .seq_a = ra.auth_seq_id,
-                        .seq_b = rb.auth_seq_id,
-                        .dist = @floatCast(d),
-                    };
-                    const ca = out_model.chains.items[ra.chain_idx].authSlice();
-                    const cb = out_model.chains.items[rb.chain_idx].authSlice();
-                    @memcpy(sb.chain_a[0..@min(ca.len, 4)], ca[0..@min(ca.len, 4)]);
-                    sb.chain_a_len = @intCast(@min(ca.len, 4));
-                    @memcpy(sb.chain_b[0..@min(cb.len, 4)], cb[0..@min(cb.len, 4)]);
-                    sb.chain_b_len = @intCast(@min(cb.len, 4));
-                    try ss_list.append(allocator, sb);
-                    // Add explicit disulfide bond to zhyd model so zhyd leaves SG unprotonated!
-                    try out_model.bonds.append(allocator, .{
-                        .atom_1 = cys_sgs.items[i].atom_idx,
-                        .atom_2 = cys_sgs.items[j].atom_idx,
-                        .order = .single,
-                        .source = .struct_conn,
-                    });
+                    try cands.append(allocator, .{ .i = i, .j = j, .d = d });
                 }
             }
+        }
+        std.mem.sort(Cand, cands.items, {}, struct {
+            fn lt(_: void, a: Cand, b: Cand) bool {
+                return a.d < b.d;
+            }
+        }.lt);
+        for (cands.items) |c| {
+            if (cys_sgs.items[c.i].used or cys_sgs.items[c.j].used) continue;
+            cys_sgs.items[c.i].used = true;
+            cys_sgs.items[c.j].used = true;
+            const ra = out_model.residues.items[cys_sgs.items[c.i].res_idx];
+            const rb = out_model.residues.items[cys_sgs.items[c.j].res_idx];
+            var sb = writer.DisulfideBond{
+                .seq_a = ra.auth_seq_id,
+                .seq_b = rb.auth_seq_id,
+                .dist = @floatCast(c.d),
+            };
+            const ca = out_model.chains.items[ra.chain_idx].authSlice();
+            const cb = out_model.chains.items[rb.chain_idx].authSlice();
+            @memcpy(sb.chain_a[0..@min(ca.len, 4)], ca[0..@min(ca.len, 4)]);
+            sb.chain_a_len = @intCast(@min(ca.len, 4));
+            @memcpy(sb.chain_b[0..@min(cb.len, 4)], cb[0..@min(cb.len, 4)]);
+            sb.chain_b_len = @intCast(@min(cb.len, 4));
+            try ss_list.append(allocator, sb);
+            // Add explicit disulfide bond AND mark bonded_inter_residue so zhyd leaves SG unprotonated!
+            out_model.atoms.items[cys_sgs.items[c.i].atom_idx].flags.bonded_inter_residue = true;
+            out_model.atoms.items[cys_sgs.items[c.j].atom_idx].flags.bonded_inter_residue = true;
+            try out_model.bonds.append(allocator, .{
+                .atom_1 = cys_sgs.items[c.i].atom_idx,
+                .atom_2 = cys_sgs.items[c.j].atom_idx,
+                .order = .single,
+                .source = .struct_conn,
+            });
         }
     }
     report.n_disulfides = @intCast(ss_list.items.len);
@@ -474,7 +552,10 @@ pub fn fixBufferWithIo(
 
         if (cfg.use_pka) {
             zhyd.place.applyChemistryWithConfig(&out_model, .{});
-            var pred = try zhyd.pka_empirical.predict(allocator, &out_model, .{});
+            var pred = if (comptime @import("build_options").propka)
+                try zhyd.pka_propka.predict(allocator, &out_model, .{})
+            else
+                try zhyd.pka_empirical.predict(allocator, &out_model, .{});
             defer pred.deinit();
             ph_overrides = try zhyd.ph_states.fromPrediction(allocator, &out_model, &pred, cfg.ph, null);
         }
@@ -549,6 +630,9 @@ fn hasMovableAtoms(work: []const WorkRes) bool {
 
 fn zfoldModelSupportsLigands(model: []const u8) bool {
     return std.ascii.eqlIgnoreCase(model, "boltz2") or
+        std.ascii.eqlIgnoreCase(model, "af3") or
+        std.ascii.eqlIgnoreCase(model, "alphafold3") or
+        std.ascii.eqlIgnoreCase(model, "esmfold2") or
         std.ascii.eqlIgnoreCase(model, "protenix2") or
         std.ascii.eqlIgnoreCase(model, "px2") or
         std.ascii.eqlIgnoreCase(model, "chai1") or
@@ -567,10 +651,34 @@ fn atomTypeElemSym(t: zhyd.element.AtomType, atom_name: []const u8) []const u8 {
         .Br => "BR",
         .I => "I",
         .Se => "SE",
+        .B => "B",
+        .Si => "SI",
+        .Li => "LI",
+        .Na => "NA",
         .Mg => "MG",
-        .Zn => "ZN",
+        .K => "K",
         .Ca => "CA",
+        .Mn => "MN",
         .Fe => "FE",
+        .Co => "CO",
+        .Ni => "NI",
+        .Cu => "CU",
+        .Zn => "ZN",
+        .As => "AS",
+        .Rb => "RB",
+        .Sr => "SR",
+        .Mo => "MO",
+        .Ag => "AG",
+        .Cd => "CD",
+        .Sn => "SN",
+        .Cs => "CS",
+        .Ba => "BA",
+        .W => "W",
+        .Pt => "PT",
+        .Au => "AU",
+        .Hg => "HG",
+        .Pb => "PB",
+        .U => "U",
         else => if (atom_name.len > 0) atom_name[0..1] else "C",
     };
 }
@@ -660,7 +768,7 @@ fn resolveZfoldBinary(io: std.Io, override: ?[]const u8) []const u8 {
     if (override) |p| return p;
     const candidates = [_][]const u8{
         "../zfold/zig-out/bin/zfold",
-        "/Users/n283t/ghq/github.com/N283T/zfold/zig-out/bin/zfold",
+        "./zig-out/bin/zfold",
     };
     for (candidates) |cand| {
         if (std.Io.Dir.cwd().access(io, cand, .{})) |_| {
@@ -761,6 +869,7 @@ fn inpaintLoopsWithZfold(
 
         // Reconstruct obs_k -> seq index mapping from spans
         const obs_to_seq = try allocator.alloc(?usize, poly_idx_l.items.len);
+        errdefer allocator.free(obs_to_seq);
         @memset(obs_to_seq, null);
         {
             var cur_seq: usize = 0;
@@ -796,6 +905,11 @@ fn inpaintLoopsWithZfold(
     }
 
     if (!any_qualifying or plans.items.len == 0) return;
+    if (plans.items.len > 26) {
+        // Fallback to geometric loop builder for >26 chain complexes
+        try buildMissingLoops(allocator, work, meta, cfg, report);
+        return;
+    }
 
     // Build colon-separated target 1-letter sequence string & temporary protein-only template model
     var seq_buf: std.ArrayListUnmanaged(u8) = .empty;
@@ -815,13 +929,15 @@ fn inpaintLoopsWithZfold(
             const aa1: u8 = if (templates.lookupTemplate(norm)) |t| t.code1 else 'A';
             try seq_buf.append(allocator, aa1);
         }
-        const tmp_cid_ch: [1]u8 = .{@as(u8, 'A') + @as(u8, @intCast(pi % 26))};
+        const tmp_cid_ch: [1]u8 = .{@as(u8, 'A') + @as(u8, @intCast(pi))};
         for (p.poly_idx) |wi| {
             const src = &work.items[wi];
             var copy = WorkRes{
                 .seq_id = src.seq_id,
+                .ins_code = src.ins_code,
                 .entity_type = .polymer,
             };
+            errdefer copy.deinit(allocator);
             copy.setComp(src.compSlice());
             copy.setChain(&tmp_cid_ch);
             for (src.atoms.items) |a| {
@@ -834,11 +950,14 @@ fn inpaintLoopsWithZfold(
         }
     }
 
-    var in_path_buf: [96]u8 = undefined;
-    var out_path_buf: [96]u8 = undefined;
     const seq_id_tmp = inpaint_tmp_counter.fetchAdd(1, .monotonic);
-    const tmp_in = try std.fmt.bufPrint(&in_path_buf, "/tmp/zfixer_inpaint_{d}_in.cif", .{seq_id_tmp});
-    const tmp_out = try std.fmt.bufPrint(&out_path_buf, "/tmp/zfixer_inpaint_{d}_out.cif", .{seq_id_tmp});
+    const proc_tag: u64 = @intFromPtr(work.items.ptr) ^ @as(u64, @truncate(@as(u96, @bitCast(std.Io.Clock.real.now(io).nanoseconds))));
+    const tmp_base: []const u8 = if (comptime @import("builtin").os.tag == .windows) "." else "/tmp";
+    const nonce: u64 = @as(u64, @truncate(@as(u96, @bitCast(std.Io.Clock.awake.now(io).nanoseconds)))) & 0xffffff;
+    const tmp_in = try std.fmt.allocPrint(allocator, "{s}/zfixer_inpaint_{x}_{d}_{x}_in.cif", .{ tmp_base, proc_tag & 0xffff_ffff, seq_id_tmp, nonce });
+    defer allocator.free(tmp_in);
+    const tmp_out = try std.fmt.allocPrint(allocator, "{s}/zfixer_inpaint_{x}_{d}_{x}_out.cif", .{ tmp_base, proc_tag & 0xffff_ffff, seq_id_tmp, nonce });
+    defer allocator.free(tmp_out);
     defer {
         std.Io.Dir.cwd().deleteFile(io, tmp_in) catch {};
         std.Io.Dir.cwd().deleteFile(io, tmp_out) catch {};
@@ -858,6 +977,7 @@ fn inpaintLoopsWithZfold(
     if (zfoldModelSupportsLigands(cfg.zfold_model)) {
         for (work.items) |*wr| {
             if (holo_ccd_paths.items.len >= 4) break;
+            if (plans.items.len + holo_ccd_paths.items.len >= 26) break;
             const comp = wr.compSlice();
             if (templates.lookupTemplate(comp) != null) continue;
             if (templates.isBufferOrSolvent(comp)) continue;
@@ -868,7 +988,7 @@ fn inpaintLoopsWithZfold(
             if (n_hvy < 4 or n_hvy > 200) continue;
 
             const lig_idx = holo_ccd_paths.items.len;
-            const lig_path = try std.fmt.allocPrint(allocator, "/tmp/zfixer_inpaint_{d}_lig_{d}.cif", .{ seq_id_tmp, lig_idx });
+            const lig_path = try std.fmt.allocPrint(allocator, "{s}/zfixer_inpaint_{x}_{d}_{x}_lig_{d}.cif", .{ tmp_base, proc_tag & 0xffff_ffff, seq_id_tmp, nonce, lig_idx });
             errdefer allocator.free(lig_path);
             writeTempLigandCcd(io, lig_path, wr) catch {
                 allocator.free(lig_path);
@@ -876,11 +996,12 @@ fn inpaintLoopsWithZfold(
             };
             try holo_ccd_paths.append(allocator, lig_path);
 
-            const lig_cid_ch: [1]u8 = .{@as(u8, 'A') + @as(u8, @intCast((plans.items.len + lig_idx) % 26))};
+            const lig_cid_ch: [1]u8 = .{@as(u8, 'A') + @as(u8, @intCast(plans.items.len + lig_idx))};
             var lcopy = WorkRes{
                 .seq_id = 1,
                 .entity_type = .non_polymer,
             };
+            errdefer lcopy.deinit(allocator);
             lcopy.setComp(comp);
             lcopy.setChain(&lig_cid_ch);
             for (wr.atoms.items) |a| {
@@ -1006,6 +1127,8 @@ fn inpaintLoopsWithZfold(
             const z_res = z_res_list[zi];
             const z_atoms = z_mdl.residueAtoms(z_res);
             const wr = &work.items[wi];
+            // Verify comp_id matches before overwriting coordinates or copying atoms
+            if (!std.mem.eql(u8, z_res.compIdSlice(), wr.compSlice())) continue;
 
             for (z_atoms) |za| {
                 if (za.is_hydrogen) continue;
@@ -1043,6 +1166,7 @@ fn inpaintLoopsWithZfold(
                 .seq_id = seq_id,
                 .entity_type = .polymer,
             };
+            errdefer nr.deinit(alloc);
             nr.setComp(z_res.compIdSlice());
             nr.setChain(cid);
             for (mdl.residueAtoms(z_res)) |za| {
@@ -1056,7 +1180,7 @@ fn inpaintLoopsWithZfold(
         }
     }.make;
 
-    for (work.items, 0..) |wr, wi| {
+    for (work.items, 0..) |*wr_ptr, wi| {
         // Check if any qualifying span inserts right BEFORE `wi`
         for (plans.items, 0..) |p, pi| {
             if (!p.has_qualifying) continue;
@@ -1075,7 +1199,8 @@ fn inpaintLoopsWithZfold(
                         if (sq_i < p.seq_lo or sq_i >= p.seq_hi) continue;
                         const zi = sq_i - p.seq_lo;
                         if (zi >= z_res_list.len) continue;
-                        const nr = try buildFromZRes(allocator, &z_mdl, z_res_list[zi], p.cid, base_seq + @as(i32, @intCast(k)));
+                        var nr = try buildFromZRes(allocator, &z_mdl, z_res_list[zi], p.cid, base_seq + @as(i32, @intCast(k)));
+                        errdefer nr.deinit(allocator);
                         try new_work.append(allocator, nr);
                         report.n_missing_residues_added += 1;
                     }
@@ -1084,8 +1209,10 @@ fn inpaintLoopsWithZfold(
             }
         }
 
-        // Move existing residue `wr` into `new_work`
-        try new_work.append(allocator, wr);
+        // Move existing residue into `new_work` and clear source slot to prevent double-free on OOM!
+        const moved_wr = wr_ptr.*;
+        wr_ptr.* = .{};
+        try new_work.append(allocator, moved_wr);
 
         // Check if any qualifying C-terminal span inserts right AFTER `wi`
         for (plans.items, 0..) |p, pi| {
@@ -1097,12 +1224,13 @@ fn inpaintLoopsWithZfold(
                 const ll = sp.seq_end - sp.seq_start;
                 if (ll == 0 or ll > cfg.max_loop_len) continue;
                 if (sp.insert_before >= p.poly_idx.len) {
-                    const base_seq = work.items[wi].seq_id + 1;
+                    const base_seq = new_work.items[new_work.items.len - 1].seq_id + 1;
                     for (sp.seq_start..sp.seq_end, 0..) |sq_i, k| {
                         if (sq_i < p.seq_lo or sq_i >= p.seq_hi) continue;
                         const zi = sq_i - p.seq_lo;
                         if (zi >= z_res_list.len) continue;
-                        const nr = try buildFromZRes(allocator, &z_mdl, z_res_list[zi], p.cid, base_seq + @as(i32, @intCast(k)));
+                        var nr = try buildFromZRes(allocator, &z_mdl, z_res_list[zi], p.cid, base_seq + @as(i32, @intCast(k)));
+                        errdefer nr.deinit(allocator);
                         try new_work.append(allocator, nr);
                         report.n_missing_residues_added += 1;
                     }
@@ -1116,6 +1244,39 @@ fn inpaintLoopsWithZfold(
     work.deinit(allocator);
     work.* = new_work;
     report.used_zfold_inpaint = true;
+}
+
+/// Fallback: if `inpaintLoopsWithZfold` encounters nucleic chains with missing loops, run geometric builder on them.
+fn hasNucleicChainMissingLoops(
+    allocator: Allocator,
+    work: []const WorkRes,
+    meta: *const seqres.FileMetadata,
+    cfg: FixConfig,
+) bool {
+    for (meta.sequences) |*cseq| {
+        const cid = cseq.chainSlice();
+        var is_nuc = false;
+        var obs: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer obs.deinit(allocator);
+        for (work) |*wr| {
+            if (std.mem.eql(u8, wr.chainSlice(), cid)) {
+                if (templates.lookupTemplate(wr.compSlice())) |t| {
+                    if (t.is_nucleic) {
+                        is_nuc = true;
+                        obs.append(allocator, wr.compSlice()) catch return false;
+                    }
+                }
+            }
+        }
+        if (!is_nuc or obs.items.len == 0) continue;
+        const sps = seqres.findMissingSpans(allocator, cseq, obs.items) catch continue;
+        defer allocator.free(sps);
+        for (sps) |sp| {
+            if (sp.is_terminal and cfg.skip_terminal_loops) continue;
+            if (sp.seq_end > sp.seq_start and sp.seq_end - sp.seq_start <= cfg.max_loop_len) return true;
+        }
+    }
+    return false;
 }
 
 fn buildMissingLoops(
@@ -1162,7 +1323,148 @@ fn buildMissingLoops(
             if (sp.is_terminal and cfg.skip_terminal_loops) continue;
             const loop_len = sp.seq_end - sp.seq_start;
             if (loop_len == 0 or loop_len > cfg.max_loop_len) continue;
-            if (sp.insert_before == 0 or sp.insert_before >= poly_idx.items.len) continue; // internal loops have both anchors
+            // Strip stale C-terminal OXT if extending past the previous C-terminus
+            if (sp.insert_before == poly_idx.items.len and !cfg.skip_terminal_loops and poly_idx.items.len > 0) {
+                const last_wr = &work.items[poly_idx.items[poly_idx.items.len - 1]];
+                if (last_wr.findAtom("OXT")) |oxt_i| {
+                    _ = last_wr.atoms.orderedRemove(oxt_i);
+                    _ = last_wr.is_new.orderedRemove(oxt_i);
+                }
+            }
+
+            // Handle N/C-terminal tails via geometric extrapolation when skip_terminal_loops == false
+            if (sp.insert_before == 0 or sp.insert_before >= poly_idx.items.len) {
+                if (sp.insert_before == 0) {
+                    const anchor_wi = poly_idx.items[0];
+                    const anchor_res = &work.items[anchor_wi];
+                    const anchor_tmpl = templates.lookupTemplate(anchor_res.compSlice()) orelse continue;
+                    const is_nuc_chain = anchor_tmpl.is_nucleic;
+                    const a_idx = if (is_nuc_chain)
+                        anchor_res.findAtom("P") orelse anchor_res.findAtom("O5'") orelse anchor_res.findAtom("C5'") orelse continue
+                    else
+                        anchor_res.findAtom("N") orelse anchor_res.findAtom("CA") orelse continue;
+                    const p_anchor = geom.Vec3{
+                        anchor_res.atoms.items[a_idx].pos.x,
+                        anchor_res.atoms.items[a_idx].pos.y,
+                        anchor_res.atoms.items[a_idx].pos.z,
+                    };
+                    const dir = geom.findUnoccupiedDirection(p_anchor, all_pts.items);
+                    const perp = geom.unit(geom.cross(dir, if (@abs(dir[2]) < 0.9) geom.Vec3{ 0, 0, 1 } else geom.Vec3{ 1, 0, 0 }));
+                    const step_sp: f64 = if (is_nuc_chain) 5.9 else 3.8;
+                    const base_seq = anchor_res.seq_id - @as(i32, @intCast(loop_len));
+                    var insert_at = anchor_wi;
+                    for (sp.seq_start..sp.seq_end, 0..) |sq_i, k| {
+                        const raw_name = cseq.resSlice(sq_i);
+                        const resolved = templates.lookupSubstitution(raw_name) orelse raw_name;
+                        const tmpl = templates.lookupTemplate(resolved) orelse continue;
+                        const dist_back = @as(f64, @floatFromInt(loop_len - k)) * step_sp;
+                        const center_pos = geom.add(p_anchor, geom.scale(dir, dist_back));
+                        const rt: geom.RigidTransform = if (tmpl.is_protein) blk: {
+                            const n_pos = geom.add(center_pos, geom.scale(dir, 1.25));
+                            const c_pos = geom.add(center_pos, geom.scale(dir, -1.25));
+                            const o_pos = geom.add(c_pos, geom.scale(perp, if (k % 2 == 0) 1.23 else -1.23));
+                            const src_bb = [4]geom.Vec3{ tmpl.atoms[0].pos, tmpl.atoms[1].pos, tmpl.atoms[2].pos, tmpl.atoms[3].pos };
+                            const dst_bb = [4]geom.Vec3{ n_pos, center_pos, c_pos, o_pos };
+                            break :blk geom.kabschRt(&src_bb, &dst_bb);
+                        } else blk: {
+                            const p_t = geom.add(center_pos, geom.scale(dir, 2.6));
+                            const c4_t = geom.add(center_pos, geom.scale(perp, 1.5));
+                            const o3_t = geom.add(center_pos, geom.scale(dir, -2.2));
+                            const src_na = [3]geom.Vec3{ tmpl.atoms[0].pos, tmpl.atoms[5].pos, tmpl.atoms[8].pos };
+                            const dst_na = [3]geom.Vec3{ p_t, c4_t, o3_t };
+                            break :blk geom.kabschRt(&src_na, &dst_na);
+                        };
+                        var new_res = WorkRes{
+                            .seq_id = base_seq + @as(i32, @intCast(k)),
+                            .entity_type = .polymer,
+                        };
+                        errdefer new_res.deinit(allocator);
+                        new_res.setComp(tmpl.comp_id);
+                        new_res.setChain(cid);
+                        for (tmpl.atoms) |ta| {
+                            const pos = rt.apply(ta.pos);
+                            var atom = zhyd.model.Atom{
+                                .pos = .{ .x = @floatCast(pos[0]), .y = @floatCast(pos[1]), .z = @floatCast(pos[2]) },
+                                .element_type = atomicNumToAtomType(ta.element),
+                                .occupancy = 1.0,
+                                .b_factor = 30.0,
+                            };
+                            atom.setName(ta.name);
+                            try new_res.atoms.append(allocator, atom);
+                            try new_res.is_new.append(allocator, true);
+                        }
+                        try work.insert(allocator, insert_at, new_res);
+                        insert_at += 1;
+                        report.n_missing_residues_added += 1;
+                    }
+                    report.n_missing_loops_built += 1;
+                } else {
+                    const anchor_wi = poly_idx.items[poly_idx.items.len - 1];
+                    const anchor_res = &work.items[anchor_wi];
+                    const anchor_tmpl = templates.lookupTemplate(anchor_res.compSlice()) orelse continue;
+                    const is_nuc_chain = anchor_tmpl.is_nucleic;
+                    const a_idx = if (is_nuc_chain)
+                        anchor_res.findAtom("O3'") orelse anchor_res.findAtom("C3'") orelse anchor_res.findAtom("C4'") orelse continue
+                    else
+                        anchor_res.findAtom("C") orelse anchor_res.findAtom("CA") orelse continue;
+                    const p_anchor = geom.Vec3{
+                        anchor_res.atoms.items[a_idx].pos.x,
+                        anchor_res.atoms.items[a_idx].pos.y,
+                        anchor_res.atoms.items[a_idx].pos.z,
+                    };
+                    const dir = geom.findUnoccupiedDirection(p_anchor, all_pts.items);
+                    const perp = geom.unit(geom.cross(dir, if (@abs(dir[2]) < 0.9) geom.Vec3{ 0, 0, 1 } else geom.Vec3{ 1, 0, 0 }));
+                    const step_sp: f64 = if (is_nuc_chain) 5.9 else 3.8;
+                    const base_seq = anchor_res.seq_id + 1;
+                    var insert_at = anchor_wi + 1;
+                    for (sp.seq_start..sp.seq_end, 0..) |sq_i, k| {
+                        const raw_name = cseq.resSlice(sq_i);
+                        const resolved = templates.lookupSubstitution(raw_name) orelse raw_name;
+                        const tmpl = templates.lookupTemplate(resolved) orelse continue;
+                        const dist_fwd = @as(f64, @floatFromInt(k + 1)) * step_sp;
+                        const center_pos = geom.add(p_anchor, geom.scale(dir, dist_fwd));
+                        const rt: geom.RigidTransform = if (tmpl.is_protein) blk: {
+                            const n_pos = geom.add(center_pos, geom.scale(dir, -1.25));
+                            const c_pos = geom.add(center_pos, geom.scale(dir, 1.25));
+                            const o_pos = geom.add(c_pos, geom.scale(perp, if (k % 2 == 0) 1.23 else -1.23));
+                            const src_bb = [4]geom.Vec3{ tmpl.atoms[0].pos, tmpl.atoms[1].pos, tmpl.atoms[2].pos, tmpl.atoms[3].pos };
+                            const dst_bb = [4]geom.Vec3{ n_pos, center_pos, c_pos, o_pos };
+                            break :blk geom.kabschRt(&src_bb, &dst_bb);
+                        } else blk: {
+                            const p_t = geom.add(center_pos, geom.scale(dir, -2.6));
+                            const c4_t = geom.add(center_pos, geom.scale(perp, 1.5));
+                            const o3_t = geom.add(center_pos, geom.scale(dir, 2.2));
+                            const src_na = [3]geom.Vec3{ tmpl.atoms[0].pos, tmpl.atoms[5].pos, tmpl.atoms[8].pos };
+                            const dst_na = [3]geom.Vec3{ p_t, c4_t, o3_t };
+                            break :blk geom.kabschRt(&src_na, &dst_na);
+                        };
+                        var new_res = WorkRes{
+                            .seq_id = base_seq + @as(i32, @intCast(k)),
+                            .entity_type = .polymer,
+                        };
+                        errdefer new_res.deinit(allocator);
+                        new_res.setComp(tmpl.comp_id);
+                        new_res.setChain(cid);
+                        for (tmpl.atoms) |ta| {
+                            const pos = rt.apply(ta.pos);
+                            var atom = zhyd.model.Atom{
+                                .pos = .{ .x = @floatCast(pos[0]), .y = @floatCast(pos[1]), .z = @floatCast(pos[2]) },
+                                .element_type = atomicNumToAtomType(ta.element),
+                                .occupancy = 1.0,
+                                .b_factor = 30.0,
+                            };
+                            atom.setName(ta.name);
+                            try new_res.atoms.append(allocator, atom);
+                            try new_res.is_new.append(allocator, true);
+                        }
+                        try work.insert(allocator, insert_at, new_res);
+                        insert_at += 1;
+                        report.n_missing_residues_added += 1;
+                    }
+                    report.n_missing_loops_built += 1;
+                }
+                continue;
+            }
 
             const prev_wi = poly_idx.items[sp.insert_before - 1];
             const next_wi = poly_idx.items[sp.insert_before];
@@ -1241,8 +1543,9 @@ fn buildMissingLoops(
                     break :blk geom.kabschRt(&src_bb, &dst_bb);
                 } else blk: {
                     // Nucleic acid backbone fit: P (idx 0) -> C4' (idx 5) -> O3' (idx 8)
+                    // Offset C4' perpendicularly by 1.5 A so the 3-point target is non-collinear!
                     const p_t = geom.add(center_pos, geom.scale(tang, -2.6));
-                    const c4_t = center_pos;
+                    const c4_t = geom.add(center_pos, geom.scale(perp, 1.5));
                     const o3_t = geom.add(center_pos, geom.scale(tang, 2.2));
                     const src_na = [3]geom.Vec3{ tmpl.atoms[0].pos, tmpl.atoms[5].pos, tmpl.atoms[8].pos };
                     const dst_na = [3]geom.Vec3{ p_t, c4_t, o3_t };
@@ -1337,16 +1640,19 @@ fn addMissingHeavyAtoms(
                     }
                 }
 
-                // Clash-avoiding chi1 rotamer sweep (12 angles x 30 deg) if sidechain atoms beyond CB were synthesized!
+                // Clash-avoiding chi1 rotamer sweep (12 angles x 30 deg) ONLY when ALL chi1+ sidechain atoms are newly built!
+                // Partial sweeps would rotate newly placed atoms away from frozen experimental sidechain neighbors and rip bonds.
                 if (tmpl.is_protein and tmpl.chi1_a != null and tmpl.chi1_b != null and tmpl.chi1_start < tmpl.atoms.len) {
+                    var all_chi_new = true;
                     var any_chi_new = false;
                     for (tmpl.chi1_start..@min(tmpl.atoms.len, 32)) |ti| {
                         if (placed_flag[ti]) {
                             any_chi_new = true;
-                            break;
+                        } else {
+                            all_chi_new = false;
                         }
                     }
-                    if (any_chi_new) {
+                    if (any_chi_new and all_chi_new) {
                         var ca_pos = placed_pos[1];
                         var cb_pos = placed_pos[4];
                         if (wr.findAtom("CA")) |ai| ca_pos = .{ wr.atoms.items[ai].pos.x, wr.atoms.items[ai].pos.y, wr.atoms.items[ai].pos.z };
@@ -1500,7 +1806,8 @@ fn relaxWorkModel(allocator: Allocator, work: []WorkRes) !void {
             }
         }
         // Inter-residue peptide C(i)-N(i+1) & CA(i)-CA(i+1) restraints when either residue has movable atoms
-        if (ri + 1 < work.len and std.mem.eql(u8, wr.chainSlice(), work[ri + 1].chainSlice())) {
+        // Skip across unbuilt chain breaks (is_chain_break_before or distance > 4.5 A) to avoid ripping chains apart!
+        if (ri + 1 < work.len and std.mem.eql(u8, wr.chainSlice(), work[ri + 1].chainSlice()) and !work[ri + 1].is_chain_break_before) {
             const c_i = wr.findAtom("C");
             const n_j = work[ri + 1].findAtom("N");
             const ca_i = wr.findAtom("CA");
@@ -1508,7 +1815,7 @@ fn relaxWorkModel(allocator: Allocator, work: []WorkRes) !void {
             if (c_i != null and n_j != null) {
                 const gi = off + c_i.?;
                 const gj = res_offsets[ri + 1] + n_j.?;
-                if (movable[gi] or movable[gj]) {
+                if ((movable[gi] or movable[gj]) and geom.dist(coords[gi], coords[gj]) <= 4.5) {
                     try bonds.append(allocator, .{ .i = gi, .j = gj, .d0 = 1.329, .k = 250.0 });
                     if (ca_i != null and ca_j != null) {
                         try bonds.append(allocator, .{ .i = off + ca_i.?, .j = res_offsets[ri + 1] + ca_j.?, .d0 = 3.80, .k = 40.0 });
@@ -1521,7 +1828,7 @@ fn relaxWorkModel(allocator: Allocator, work: []WorkRes) !void {
             if (o3_i != null and p_j != null) {
                 const gi = off + o3_i.?;
                 const gj = res_offsets[ri + 1] + p_j.?;
-                if (movable[gi] or movable[gj]) {
+                if ((movable[gi] or movable[gj]) and geom.dist(coords[gi], coords[gj]) <= 4.5) {
                     try bonds.append(allocator, .{ .i = gi, .j = gj, .d0 = 1.607, .k = 220.0 });
                 }
             }
@@ -1548,11 +1855,16 @@ fn buildZhydModel(allocator: Allocator, work: []const WorkRes) !zhyd.model.Model
     errdefer mdl.deinit();
 
     var serial: u32 = 1;
+    var prev_is_poly = false;
     for (work) |*wr| {
         const cid = wr.chainSlice();
-        // Reuse last chain if same chain_id, else create a new Chain entry
+        const is_poly = (templates.lookupTemplate(wr.compSlice()) != null) or (wr.entity_type == .polymer);
+        // Split chain on chain_id change OR polymer <-> non-polymer transition (fixes zhyd termini!)
         const chain_idx: u32 = blk: {
-            if (mdl.chains.items.len > 0 and std.mem.eql(u8, mdl.chains.items[mdl.chains.items.len - 1].authSlice(), cid)) {
+            if (mdl.chains.items.len > 0 and
+                std.mem.eql(u8, mdl.chains.items[mdl.chains.items.len - 1].authSlice(), cid) and
+                prev_is_poly == is_poly)
+            {
                 break :blk @intCast(mdl.chains.items.len - 1);
             }
             var ch = zhyd.model.Chain{
@@ -1567,6 +1879,7 @@ fn buildZhydModel(allocator: Allocator, work: []const WorkRes) !zhyd.model.Model
             try mdl.chains.append(allocator, ch);
             break :blk @intCast(mdl.chains.items.len - 1);
         };
+        prev_is_poly = is_poly;
 
         const res_idx: u32 = @intCast(mdl.residues.items.len);
         const atom_start: u32 = @intCast(mdl.atoms.items.len);
@@ -1583,9 +1896,11 @@ fn buildZhydModel(allocator: Allocator, work: []const WorkRes) !zhyd.model.Model
             .chain_idx = chain_idx,
             .seq_id = wr.seq_id,
             .auth_seq_id = wr.seq_id,
+            .ins_code = wr.ins_code,
+            .is_chain_break_before = wr.is_chain_break_before,
             .atom_start = atom_start,
             .atom_end = atom_end,
-            .entity_type = if (templates.lookupTemplate(wr.compSlice()) != null)
+            .entity_type = if (is_poly)
                 .polymer
             else if (templates.isWater(wr.compSlice()))
                 .water
