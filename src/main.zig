@@ -19,7 +19,12 @@ const usage_text =
     \\      --mutate SPEC           Point mutation `CHAIN:RESNUM:NEW3` (e.g. A:42:VAL, repeatable)
     \\      --no-missing-residues   Skip rebuilding missing loops from SEQRES / _entity_poly_seq
     \\      --include-terminal-loops Also build missing N/C-terminal tails (default: internal loops only)
-    \\      --max-loop-len N        Maximum missing loop length to build geometrically (default: 30)
+    \\      --max-loop-len N        Maximum missing loop length to build (default: 30)
+    \\      --loop-engine ENGINE    Loop builder: geometric (CPU, default) or zfold (PATCHR++ diffusion)
+    \\      --zfold-bin PATH        Path to zfold executable for --loop-engine zfold (auto-detected)
+    \\      --zfold-model NAME      zfold model for neural loop inpainting (default: boltz2)
+    \\      --zfold-quant MODE      zfold weight quantization: none, bf16 (default), q8, q4
+    \\      --zfold-steps N         Override zfold diffusion steps during neural loop inpainting
     \\      --no-missing-atoms      Skip rebuilding missing heavy atoms & terminal OXT
     \\      --no-oxt                Skip adding missing C-terminal OXT atoms
     \\      --no-hydrogens          Skip adding hydrogens via zhyd
@@ -28,6 +33,11 @@ const usage_text =
     \\      --no-opt                Skip zhyd H-bond rotator / Asn-Gln-His flip optimization
     \\      --no-flip               Skip Asn/Gln/His 180-deg flip optimization (keep OH/SH/NH3+ opt)
     \\      --water-h               Also place hydrogens on retained water molecules
+    \\      --add-solvent           Solvate in periodic TIP3P water box + charge-neutralizing ions
+    \\      --box-padding FLOAT     Solvent box padding around solute in Angstroms (default: 10.0)
+    \\      --ionic-strength FLOAT  Physiological salt concentration in mol/L (default: 0.15)
+    \\      --pos-ion NAME          Positive counter-ion: NA (default), K, LI
+    \\      --neg-ion NAME          Negative counter-ion: CL (default), BR, I
     \\      --validate-poses        Run pure-Zig PoseBusters validation on retained HETATM ligands
     \\      --json PATH             Write detailed repair & validation summary as JSON
     \\  -q, --quiet                 Suppress progress output
@@ -125,6 +135,22 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "--max-loop-len")) {
             const v = nextVal(args, &i, a);
             cfg.max_loop_len = std.fmt.parseInt(u32, v, 10) catch fail("invalid --max-loop-len '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--loop-engine")) {
+            const v = nextVal(args, &i, a);
+            if (std.ascii.eqlIgnoreCase(v, "geometric")) {
+                cfg.loop_engine = .geometric;
+            } else if (std.ascii.eqlIgnoreCase(v, "zfold")) {
+                cfg.loop_engine = .zfold;
+            } else fail("invalid --loop-engine '{s}' (want geometric or zfold)", .{v});
+        } else if (std.mem.eql(u8, a, "--zfold-bin")) {
+            cfg.zfold_bin = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--zfold-model")) {
+            cfg.zfold_model = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--zfold-quant")) {
+            cfg.zfold_quant = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--zfold-steps")) {
+            const v = nextVal(args, &i, a);
+            cfg.zfold_steps = std.fmt.parseInt(u32, v, 10) catch fail("invalid --zfold-steps '{s}'", .{v});
         } else if (std.mem.eql(u8, a, "--no-missing-atoms")) {
             cfg.add_missing_atoms = false;
         } else if (std.mem.eql(u8, a, "--no-oxt")) {
@@ -142,6 +168,18 @@ pub fn main(init: std.process.Init) !void {
             cfg.flip_asn_gln_his = false;
         } else if (std.mem.eql(u8, a, "--water-h")) {
             cfg.add_water_hydrogens = true;
+        } else if (std.mem.eql(u8, a, "--add-solvent")) {
+            cfg.add_solvent = true;
+        } else if (std.mem.eql(u8, a, "--box-padding")) {
+            const v = nextVal(args, &i, a);
+            cfg.solvent_cfg.padding = std.fmt.parseFloat(f64, v) catch fail("invalid --box-padding '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--ionic-strength")) {
+            const v = nextVal(args, &i, a);
+            cfg.solvent_cfg.ionic_strength = std.fmt.parseFloat(f64, v) catch fail("invalid --ionic-strength '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--pos-ion")) {
+            cfg.solvent_cfg.positive_ion = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--neg-ion")) {
+            cfg.solvent_cfg.negative_ion = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--validate-poses")) {
             cfg.validate_poses = true;
         } else if (std.mem.eql(u8, a, "--json")) {
@@ -166,25 +204,26 @@ pub fn main(init: std.process.Init) !void {
     defer gpa.free(raw);
 
     const is_pdb = (zhyd.run.detectFormat(in_path) == .pdb);
-    var res = zfixer.fixer.fixBuffer(gpa, raw, is_pdb, cfg) catch |err|
+    var res = zfixer.fixer.fixBufferWithIo(gpa, io, raw, is_pdb, cfg) catch |err|
         fail("fix '{s}': {s}", .{ in_path, @errorName(err) });
     defer res.model.deinit();
     defer res.report.deinit();
 
-    try zfixer.writer.writeStructure(io, out_path, &res.model, res.report.disulfides);
+    try zfixer.writer.writeStructure(io, out_path, &res.model, res.report.disulfides, res.report.solvent.box);
     const t1 = std.Io.Clock.awake.now(io);
     const ms = elapsedMs(t0, t1);
 
     if (!cfg.quiet) {
         const r = res.report;
         std.debug.print("zfixer {s}: {s} -> {s} ({d:.1} ms)\n", .{ build_options.version, in_path, out_path, ms });
-        std.debug.print("  Repairs: altlocs=-{d} | nonstd={d} | heterogens=-{d} | mutations={d} | loops={d} (+{d} res) | heavy_atoms=+{d} | OXT=+{d} | SS={d}\n", .{
+        std.debug.print("  Repairs: altlocs=-{d} | nonstd={d} | heterogens=-{d} | mutations={d} | loops={d} (+{d} res, engine={s}) | heavy_atoms=+{d} | OXT=+{d} | SS={d}\n", .{
             r.n_altlocs_removed,
             r.n_nonstandard_replaced,
             r.n_heterogens_removed,
             r.n_mutations_applied,
             r.n_missing_loops_built,
             r.n_missing_residues_added,
+            if (r.used_zfold_inpaint) "zfold" else "geometric",
             r.n_missing_heavy_atoms_added,
             r.n_oxt_added,
             r.n_disulfides,
@@ -192,6 +231,22 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("  zhyd:    +{d} hydrogens (pH={d:.1}, pKa={any}, movers_opt={d}) | Output: {d} chains, {d} residues, {d} atoms\n", .{
             r.n_hydrogens_added, cfg.ph, cfg.use_pka, r.n_movers_optimized, r.n_final_chains, r.n_final_residues, r.n_final_atoms,
         });
+        if (r.solvent.box.valid) {
+            const s = r.solvent;
+            const net_q = s.solute_charge + @as(i32, @intCast(s.n_pos_ions)) - @as(i32, @intCast(s.n_neg_ions));
+            std.debug.print("  solvent: box={d:.2}x{d:.2}x{d:.2} A | +{d} HOH | +{d} {s}, +{d} {s} | solute_q={d}, net_q={d}\n", .{
+                s.box.lx,
+                s.box.ly,
+                s.box.lz,
+                s.n_waters_added,
+                s.n_pos_ions,
+                cfg.solvent_cfg.positive_ion,
+                s.n_neg_ions,
+                cfg.solvent_cfg.negative_ion,
+                s.solute_charge,
+                net_q,
+            });
+        }
         for (r.pose_reports) |pr| {
             std.debug.print("  [posebusters] {s} {s}:{d} ({d} atoms, {d} bonds): PB-valid={any} ({d}/{d}) | min_d={d:.2}A clash={d} vol_ov={d:.2}% ring_dev={d:.3}A\n", .{
                 pr.compSlice(),
@@ -218,7 +273,7 @@ pub fn main(init: std.process.Init) !void {
         const jw = &jfw.interface;
         const r = res.report;
         try jw.print(
-            "{{\n  \"version\": \"{s}\",\n  \"input\": \"{s}\",\n  \"output\": \"{s}\",\n  \"elapsed_ms\": {d:.2},\n  \"altlocs_removed\": {d},\n  \"nonstandard_replaced\": {d},\n  \"heterogens_removed\": {d},\n  \"mutations_applied\": {d},\n  \"missing_loops_built\": {d},\n  \"missing_residues_added\": {d},\n  \"missing_heavy_atoms_added\": {d},\n  \"oxt_added\": {d},\n  \"disulfides\": {d},\n  \"hydrogens_added\": {d},\n  \"movers_optimized\": {d},\n  \"final_chains\": {d},\n  \"final_residues\": {d},\n  \"final_atoms\": {d}\n}}\n",
+            "{{\n  \"version\": \"{s}\",\n  \"input\": \"{s}\",\n  \"output\": \"{s}\",\n  \"elapsed_ms\": {d:.2},\n  \"altlocs_removed\": {d},\n  \"nonstandard_replaced\": {d},\n  \"heterogens_removed\": {d},\n  \"mutations_applied\": {d},\n  \"missing_loops_built\": {d},\n  \"missing_residues_added\": {d},\n  \"used_zfold_inpaint\": {any},\n  \"missing_heavy_atoms_added\": {d},\n  \"oxt_added\": {d},\n  \"disulfides\": {d},\n  \"hydrogens_added\": {d},\n  \"movers_optimized\": {d},\n  \"solvent_waters_added\": {d},\n  \"solvent_pos_ions\": {d},\n  \"solvent_neg_ions\": {d},\n  \"solvent_solute_charge\": {d},\n  \"solvent_box\": [{d:.3}, {d:.3}, {d:.3}],\n  \"final_chains\": {d},\n  \"final_residues\": {d},\n  \"final_atoms\": {d}\n}}\n",
             .{
                 build_options.version,
                 in_path,
@@ -230,11 +285,19 @@ pub fn main(init: std.process.Init) !void {
                 r.n_mutations_applied,
                 r.n_missing_loops_built,
                 r.n_missing_residues_added,
+                r.used_zfold_inpaint,
                 r.n_missing_heavy_atoms_added,
                 r.n_oxt_added,
                 r.n_disulfides,
                 r.n_hydrogens_added,
                 r.n_movers_optimized,
+                r.solvent.n_waters_added,
+                r.solvent.n_pos_ions,
+                r.solvent.n_neg_ions,
+                r.solvent.solute_charge,
+                r.solvent.box.lx,
+                r.solvent.box.ly,
+                r.solvent.box.lz,
                 r.n_final_chains,
                 r.n_final_residues,
                 r.n_final_atoms,

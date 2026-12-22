@@ -4,30 +4,33 @@ Pure-Zig, zero-Python / zero-OpenMM / zero-RDKit **PDBFixer** powered by [`zhyd`
 
 ## Features
 
-- **PDB, mmCIF, `.pdb.gz`, and `.cif.gz` I/O**: native streaming reader/writer with `SSBOND` / `_struct_conn` disulfide preservation and automatic `.cif`/`.pdb` output selection.
+- **PDB, mmCIF, `.pdb.gz`, and `.cif.gz` I/O**: native streaming reader/writer with `SSBOND` / `_struct_conn` disulfide records, `CRYST1` / `_cell` periodic unit cells, and automatic `.cif`/`.pdb` output selection.
 - **Alternate conformations & chain selection**: resolves `altloc` to highest occupancy (`A` tie-break), selects `--model N`, and filters `--keep-chains` / `--remove-chains`.
 - **Nonstandard residue replacement (126+ OpenMM PDBFixer table + `MODRES` / `_pdbx_struct_mod_residue`)**: converts `MSE → MET` (`SE → SD`), `SEP → SER`, `TPO → THR`, `PTR → TYR`, `CSO/CYX/CYM → CYS`, `KCX → LYS`, `PCA → GLU`, `HYP → PRO`, D-amino acids, etc.
 - **Heterogen & solvent control (`--keep-heterogens`)**: `all`, `water` (PDBFixer `keepWater=True`), `ligands` (keeps drug ligands & catalytic metals while stripping waters & crystallization buffers like `SO4/GOL/EDO/PEG`), or `none` (`keepWater=False`).
 - **In-place point mutations (`--mutate A:42:VAL`)**: preserves backbone + `Cβ` and rebuilds the new sidechain.
-- **Missing internal loop reconstruction**: parses PDB `SEQRES` and mmCIF `_entity_poly_seq`, aligns via Gotoh affine-gap DP (with nonstandard normalization), builds missing loops into unoccupied space, and locally relaxes newly added atoms with original experimental atoms frozen (`0.000 Å` drift).
+- **Missing loop reconstruction (`--loop-engine geometric | zfold`)**: parses PDB `SEQRES` and mmCIF `_entity_poly_seq`, aligns via semi-global 3-state Gotoh affine-gap DP (free N/C-terminal tails, nonstandard normalization), and supports two engines:
+  - `geometric` (default, pure CPU, milliseconds): unoccupied-arc loop builder + local bond/clash CG relaxation with original experimental atoms frozen (`0.000 Å` drift).
+  - `zfold` (neural diffusion bridge): automatically invokes [`zfold --inpaint`](https://github.com/N283T/zfold) (PATCHR++ Template-Constrained Diffusion + Stage-2 Local Refinement Diffusion + junction relaxer) for full-atom neural loop completion, merging the rebuilt loops seamlessly while keeping retained ligands/cofactors intact.
 - **Missing heavy atoms & C-terminal `OXT`**: exact 3×3 SVD Kabsch template superposition + clash-avoiding `χ1` rotamer sweep (12 angles × 30°) + local bond/angle/repulsion CG relaxation.
 - **Disulfide detection (`SG–SG ≤ 2.5 Å`)**: automatically emits `SSBOND` / `_struct_conn` and registers covalent bonds with `zhyd` so disulfide cysteines stay unprotonated.
-- **In-memory `zhyd` hydrogen placement & optimization**: adds hydrogens at target `--ph` using pKa-driven protonation states (`zhyd` empirical or `-Dpropka=true` PROPKA 3.5.1) plus full `reduce`-grade Asn/Gln/His flip and OH/SH/NH3+ H-bond rotator optimization.
+- **In-memory `zhyd` hydrogen placement & optimization**: adds hydrogens at target `--ph` using pKa-driven protonation states (`zhyd` empirical or `-Dpropka=true` PROPKA 3.5.1), runs `reduce`-grade Asn/Gln/His flip and OH/SH/NH3+ H-bond rotator optimization, and prunes inactive tautomeric H sentinels cleanly.
+- **Explicit periodic solvent box & physiological ion placement (`--add-solvent`)**: builds an orthorhombic periodic TIP3P water box (`0.997 g/cm³`, `--box-padding`, default `10.0 Å`) with O(N) 3D spatial-hash overlap pruning, computes exact net solute formal charge from `zhyd`'s protonation states, places neutralizing counter-ions + physiological salt (`--ionic-strength`, default `0.15 M`, `--pos-ion`/`--neg-ion`), and writes standard `CRYST1` (PDB) / `_cell` + `_symmetry` (mmCIF) records.
 - **Built-in PoseBusters validation (`--validate-poses`)**: zero-RDKit, `zchem`-powered 8-check physical/chemical validity check on all retained HETATM ligands (connectivity, bond lengths, 1,3 angles, internal clash, planar ring flatness, protein distance/clash, and 3D voxel `ShapeTversky` volume overlap).
 
 ## Real-World PDB Benchmarks (Apple M5 Ultra, ReleaseFast)
 
-| PDB Structure | Size (Final) | Repairs Applied | `zhyd` Hydrogens & Opt (`pH 7.4`) | PoseBusters (`--validate-poses`) | Wall Time |
-|---|---:|---|---|---|---:|
-| **`1CRN`** (Crambin) | 46 aa, 648 atoms | 3 disulfides detected | `+321 H`, 20 movers | — | **`2.0 ms`** |
-| **`1UBQ`** (Ubiquitin) | 76 aa, 1,232 atoms | `-58` waters | `+630 H`, 28 movers | — | **`2.9 ms`** |
-| **`2F4J`** (Abl kinase + VX-680) | 288 aa, 4,666 atoms | `-211` waters/buffers | `+2,305 H`, 97 movers | **`VX6`: `PB-valid (8/8)`**, `min_d=2.63 Å`, `vol_ov=0.00%` | **`22.6 ms`** |
-| **`4HHB`** (Hemoglobin tetramer) | 578 aa, 9,087 atoms | `-223` waters/buffers, 4× HEM kept | `+4,529 H`, 198 movers | 4× `HEM` checked (detects Fe–His `2.14 Å` coord bond) | **`41.0 ms`** |
-| **`1STP`** (Streptavidin + Biotin) | 146 aa, 2,091 atoms | **2 missing loops (`+24` aa)**, `+1 OXT`, `-84` waters | `+1,012 H`, 58 movers | **`BTN`: `PB-valid (8/8)`**, `min_d=2.58 Å`, `vol_ov=0.00%` | **`63.2 ms`** |
+| PDB Structure | Mode / Options | Size (Final) | Repairs, Hydrogens & Solvent | Validation (`--validate-poses` / Geometry) | Wall Time |
+|---|---|---:|---|---|---:|
+| **`1CRN`** (Crambin) | Dry repair (`pH 7.4`) | 46 aa, 648 atoms | 3 disulfides, `+321 H`, 20 movers | — | **`2.0 ms`** |
+| **`1UBQ`** (Ubiquitin) | `--add-solvent` (`10 Å`, `0.15 M`) | 4,320 res, **13,907 atoms** | `+629 H`, `+4,216 HOH`, `+14 Na⁺ / +14 Cl⁻` (`net_q=0`) | `CRYST1 51.48×52.37×56.62 Å` | **`42.7 ms`** |
+| **`2F4J`** (Abl kinase + VX-680) | `--keep-heterogens ligands --add-solvent` | 13,723 res, **44,772 atoms** | `-211` het, `+2,300 H`, `+13,338 HOH`, `+54 Na⁺ / +43 Cl⁻` (`solute_q=-11, net_q=0`) | **`VX6`: `PB-valid (8/8)`**, `min_d=2.63 Å`, `vol_ov=0.00%` | **`26.3 ms`** |
+| **`4HHB`** (Hemoglobin tetramer) | Dry repair (`pH 7.4`) | 578 aa, 9,087 atoms | `-223` het, 4× `HEM` kept, `+4,529 H`, 198 movers | 4× `HEM` checked | **`41.0 ms`** |
+| **`1M17`** (EGFR kinase + Erlotinib) | **`--loop-engine zfold`** (`boltz2 bf16`) + `--add-solvent` | 21,037 res, **67,126 atoms** | `-14` altlocs, **12-aa internal loop via PATCHR++**, `+1 OXT`, `+2,637 H`, `+20,577 HOH`, `+71 Na⁺ / +64 Cl⁻` (`solute_q=-7, net_q=0`) | **`AQ4`: `PB-valid (8/8)`** (`min_d=2.70 Å`, `0` clashes) + **323/323 `C–N` bonds (`max=1.417 Å`, 0 outliers)** | **`15.0 s`** |
 
 ## Build & Usage
 
-Requires Zig `0.17.1` with `../zhyd` and `../zchem` checked out alongside `zfixer`.
+Requires Zig `0.17.1` with `../zhyd` and `../zchem` checked out alongside `zfixer`. (`--loop-engine zfold` optionally invokes `../zfold/zig-out/bin/zfold` or `zfold` in `PATH`.)
 
 ```bash
 zig build -Doptimize=ReleaseFast
@@ -36,8 +39,13 @@ zig build test --summary all
 # Optional: enable PROPKA 3.5.1 (LGPL-2.1) via zhyd/zpropka
 zig build -Dpropka=true -Doptimize=ReleaseFast
 
-# Repair a PDB/mmCIF structure for docking or MD prep
-./zig-out/bin/zfixer 2f4j.cif.gz -o 2f4j_fixed.cif --ph 7.4 --keep-heterogens ligands --validate-poses --json report.json
+# Fast CPU repair + PoseBusters validation + periodic TIP3P/NaCl MD box (26 ms on 45k atoms!)
+./zig-out/bin/zfixer 2f4j.cif.gz -o 2f4j_md.cif --ph 7.4 --keep-heterogens ligands \
+  --add-solvent --box-padding 10 --ionic-strength 0.15 --validate-poses --json report.json
+
+# Full end-to-end neural loop completion (Boltz-2 PATCHR++) + pKa H + MD box + PoseBusters
+./zig-out/bin/zfixer 1m17.cif.gz -o 1m17_md.cif --loop-engine zfold --zfold-model boltz2 --zfold-quant bf16 \
+  --ph 7.4 --keep-heterogens ligands --add-solvent --validate-poses
 
 # Mutate a residue and export clean PDB
 ./zig-out/bin/zfixer 1crn.cif.gz -o 1crn_T1V.pdb --mutate A:1:VAL --ph 7.0 --keep-heterogens none

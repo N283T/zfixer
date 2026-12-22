@@ -3,6 +3,7 @@
 const std = @import("std");
 const zhyd = @import("zhyd");
 const templates = @import("templates.zig");
+const solvent = @import("solvent.zig");
 
 pub const DisulfideBond = struct {
     chain_a: [4]u8 = @splat(' '),
@@ -55,6 +56,7 @@ pub fn writeStructure(
     path: []const u8,
     mdl: *const zhyd.model.Model,
     disulfides: []const DisulfideBond,
+    box: solvent.BoxDimensions,
 ) !void {
     const file = try std.Io.Dir.cwd().createFile(io, path, .{});
     defer file.close(io);
@@ -62,14 +64,14 @@ pub fn writeStructure(
     var fw = file.writerStreaming(io, &buf);
     const w = &fw.interface;
     if (std.ascii.endsWithIgnoreCase(path, ".pdb")) {
-        try writePdb(w, mdl, disulfides);
+        try writePdb(w, mdl, disulfides, box);
     } else {
-        try writeCif(w, mdl, disulfides);
+        try writeCif(w, mdl, disulfides, box);
     }
     try w.flush();
 }
 
-pub fn writeCif(w: anytype, mdl: *const zhyd.model.Model, disulfides: []const DisulfideBond) !void {
+pub fn writeCif(w: anytype, mdl: *const zhyd.model.Model, disulfides: []const DisulfideBond, box: solvent.BoxDimensions) !void {
     try w.writeAll(
         \\data_zfixer
         \\_entry.id zfixer
@@ -77,6 +79,21 @@ pub fn writeCif(w: anytype, mdl: *const zhyd.model.Model, disulfides: []const Di
         \\#
         \\
     );
+    if (box.valid) {
+        try w.print(
+            \\_cell.entry_id zfixer
+            \\_cell.length_a {d:.3}
+            \\_cell.length_b {d:.3}
+            \\_cell.length_c {d:.3}
+            \\_cell.angle_alpha 90.00
+            \\_cell.angle_beta 90.00
+            \\_cell.angle_gamma 90.00
+            \\_symmetry.entry_id zfixer
+            \\_symmetry.space_group_name_H-M 'P 1'
+            \\#
+            \\
+        , .{ box.lx, box.ly, box.lz });
+    }
     if (disulfides.len > 0) {
         try w.writeAll(
             \\loop_
@@ -140,7 +157,8 @@ pub fn writeCif(w: anytype, mdl: *const zhyd.model.Model, disulfides: []const Di
             serial += 1;
         }
         // 2. Added hydrogens belonging to this residue (appended by zhyd after original_atom_count)
-        if (mdl.original_atom_count < mdl.atoms.items.len) {
+        // Skip scan for TIP3P solvent waters that already carry H1/H2 inside [atom_start..atom_end]
+        if (mdl.original_atom_count < mdl.atoms.items.len and !(res.entity_type == .water and res.atom_end - res.atom_start >= 3)) {
             for (mdl.atoms.items[mdl.original_atom_count..]) |a| {
                 if (a.residue_idx == ri) {
                     try writeCifAtom(w, serial, rec_type, &a, comp, cid, ent_id, is_std, res.auth_seq_id);
@@ -196,8 +214,13 @@ fn fmtSeqId(buf: *[12]u8, seq_id: i32) []const u8 {
         std.fmt.bufPrint(buf, "-{d}", .{@as(u32, @intCast(-seq_id))}) catch "0";
 }
 
-pub fn writePdb(w: anytype, mdl: *const zhyd.model.Model, disulfides: []const DisulfideBond) !void {
+pub fn writePdb(w: anytype, mdl: *const zhyd.model.Model, disulfides: []const DisulfideBond, box: solvent.BoxDimensions) !void {
     try w.writeAll("REMARK   1 REPAIRED BY ZFIXER (PURE-ZIG PDBFIXER + ZHYD)\n");
+    if (box.valid) {
+        try w.print("CRYST1{d: >9.3}{d: >9.3}{d: >9.3}  90.00  90.00  90.00 P 1           1\n", .{
+            box.lx, box.ly, box.lz,
+        });
+    }
     for (disulfides, 0..) |ss, i| {
         const ca: u8 = if (ss.chainASlice().len > 0) ss.chainASlice()[0] else 'A';
         const cb: u8 = if (ss.chainBSlice().len > 0) ss.chainBSlice()[0] else 'A';
@@ -231,7 +254,7 @@ pub fn writePdb(w: anytype, mdl: *const zhyd.model.Model, disulfides: []const Di
             try writePdbAtom(w, serial, rec_type, &a, comp, cid_ch, res.auth_seq_id);
             serial += 1;
         }
-        if (mdl.original_atom_count < mdl.atoms.items.len) {
+        if (mdl.original_atom_count < mdl.atoms.items.len and !(res.entity_type == .water and res.atom_end - res.atom_start >= 3)) {
             for (mdl.atoms.items[mdl.original_atom_count..]) |a| {
                 if (a.residue_idx == ri) {
                     try writePdbAtom(w, serial, rec_type, &a, comp, cid_ch, res.auth_seq_id);

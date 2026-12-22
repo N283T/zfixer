@@ -13,6 +13,7 @@
 //!   9. Add & optimize hydrogens at target `--ph` directly via `zhyd` (`reduce`-grade Asn/Gln/His
 //!      flips + OH/SH/NH3+ H-bond rotators + pKa titration via `zhyd` / optional PROPKA 3.5.1!)
 //!  10. Optional `zchem`-powered PoseBusters physical/chemical ligand validation (`--validate-poses`)
+//!  11. Optional periodic TIP3P water box + charge-neutralizing physiological ions (`--add-solvent`)
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -21,7 +22,13 @@ const templates = @import("templates.zig");
 const geom = @import("geom.zig");
 const seqres = @import("seqres.zig");
 const posebusters = @import("posebusters.zig");
+const solvent = @import("solvent.zig");
 const writer = @import("writer.zig");
+
+pub const LoopEngine = enum {
+    geometric, // Fast CPU-only unoccupied-arc + CG loop builder (default)
+    zfold, // Neural diffusion loop completion via `zfold --inpaint` (PATCHR++)
+};
 
 pub const HeterogenPolicy = enum {
     all, // keep all heterogens & waters
@@ -46,6 +53,11 @@ pub const FixConfig = struct {
     add_missing_residues: bool = true,
     skip_terminal_loops: bool = true,
     max_loop_len: u32 = 30,
+    loop_engine: LoopEngine = .geometric,
+    zfold_bin: ?[]const u8 = null,
+    zfold_model: []const u8 = "boltz2",
+    zfold_quant: []const u8 = "bf16",
+    zfold_steps: ?u32 = null,
     add_missing_atoms: bool = true,
     add_terminal_oxt: bool = true,
     add_hydrogens: bool = true,
@@ -54,6 +66,8 @@ pub const FixConfig = struct {
     optimize_hydrogens: bool = true,
     flip_asn_gln_his: bool = true,
     add_water_hydrogens: bool = false,
+    add_solvent: bool = false,
+    solvent_cfg: solvent.SolventConfig = .{},
     validate_poses: bool = false,
     quiet: bool = false,
 };
@@ -67,11 +81,13 @@ pub const FixReport = struct {
     n_mutations_applied: u32 = 0,
     n_missing_loops_built: u32 = 0,
     n_missing_residues_added: u32 = 0,
+    used_zfold_inpaint: bool = false,
     n_missing_heavy_atoms_added: u32 = 0,
     n_oxt_added: u32 = 0,
     n_disulfides: u32 = 0,
     n_hydrogens_added: u32 = 0,
     n_movers_optimized: u32 = 0,
+    solvent: solvent.SolventReport = .{},
     n_final_chains: u32 = 0,
     n_final_residues: u32 = 0,
     n_final_atoms: u32 = 0,
@@ -144,6 +160,11 @@ const WorkRes = struct {
     }
 };
 
+pub const FixResult = struct {
+    model: zhyd.model.Model,
+    report: FixReport,
+};
+
 /// Run the full PDBFixer + zhyd + PoseBusters pipeline on raw PDB or mmCIF text.
 /// Returns the repaired `zhyd.model.Model` and detailed `FixReport`.
 pub fn fixBuffer(
@@ -151,7 +172,18 @@ pub fn fixBuffer(
     raw: []const u8,
     is_pdb: bool,
     cfg: FixConfig,
-) !struct { model: zhyd.model.Model, report: FixReport } {
+) !FixResult {
+    return fixBufferWithIo(allocator, null, raw, is_pdb, cfg);
+}
+
+/// Same as `fixBuffer`, supplying `io` so `--loop-engine zfold` can invoke `zfold --inpaint`.
+pub fn fixBufferWithIo(
+    allocator: Allocator,
+    io_opt: ?std.Io,
+    raw: []const u8,
+    is_pdb: bool,
+    cfg: FixConfig,
+) !FixResult {
     var report = FixReport{ .allocator = allocator };
     errdefer report.deinit();
 
@@ -360,9 +392,14 @@ pub fn fixBuffer(
         }
     }
 
-    // 6. Detect & build missing internal loops from SEQRES / _entity_poly_seq
+    // 6. Detect & build missing loops from SEQRES / _entity_poly_seq (geometric or neural zfold --inpaint)
     if (cfg.add_missing_residues and meta.sequences.len > 0) {
-        try buildMissingLoops(allocator, &work, &meta, cfg, &report);
+        if (cfg.loop_engine == .zfold) {
+            const io = io_opt orelse return error.MissingIoForZfold;
+            try inpaintLoopsWithZfold(allocator, io, &work, &meta, cfg, &report);
+        } else {
+            try buildMissingLoops(allocator, &work, &meta, cfg, &report);
+        }
     }
 
     // 7. Detect & rebuild missing heavy atoms + terminal OXT (Kabsch + chi1 clash-free rotamer sweep)
@@ -370,8 +407,8 @@ pub fn fixBuffer(
         try addMissingHeavyAtoms(allocator, &work, cfg, &report);
     }
 
-    // 7b. Relax all newly synthesized atoms locally with frozen original experimental atoms
-    if (report.n_missing_heavy_atoms_added > 0 or report.n_missing_residues_added > 0) {
+    // 7b. Relax any newly synthesized atoms locally with frozen original experimental atoms
+    if (hasMovableAtoms(work.items)) {
         try relaxWorkModel(allocator, work.items);
     }
 
@@ -465,17 +502,437 @@ pub fn fixBuffer(
                 _ = try zhyd.optimize.optimizer.optimize(allocator, movers, &out_model, .{});
             }
         }
+
+        // Remove absent tautomeric hydrogens deactivated by zhyd optimizer (e.g. inactive HIS HD1/HE2 sentinels)
+        if (out_model.original_atom_count < out_model.atoms.items.len) {
+            var write_idx: usize = out_model.original_atom_count;
+            var read_idx: usize = out_model.original_atom_count;
+            while (read_idx < out_model.atoms.items.len) : (read_idx += 1) {
+                const a = out_model.atoms.items[read_idx];
+                if (!zhyd.optimize.mover.isAbsentH(a)) {
+                    out_model.atoms.items[write_idx] = a;
+                    write_idx += 1;
+                }
+            }
+            out_model.atoms.items.len = write_idx;
+            report.n_hydrogens_added = @intCast(write_idx - out_model.original_atom_count);
+        }
     }
 
-    // 10. Optional PoseBusters validation on retained HETATM ligands
+    // 10. Optional PoseBusters validation on retained HETATM ligands (run before solvation; rigid box shift preserves all distances)
     if (cfg.validate_poses) {
         report.pose_reports = try posebusters.validateModelLigands(allocator, &out_model);
+    }
+
+    // 11. Optional periodic TIP3P water box + charge-neutralizing physiological ion placement
+    if (cfg.add_solvent) {
+        report.solvent = try solvent.addSolvent(allocator, &out_model, cfg.solvent_cfg);
     }
 
     report.n_final_chains = @intCast(out_model.chains.items.len);
     report.n_final_residues = @intCast(out_model.residues.items.len);
     report.n_final_atoms = @intCast(out_model.atoms.items.len);
     return .{ .model = out_model, .report = report };
+}
+
+fn hasMovableAtoms(work: []const WorkRes) bool {
+    for (work) |*wr| {
+        for (wr.is_new.items) |m| if (m) return true;
+    }
+    return false;
+}
+
+fn resolveZfoldBinary(io: std.Io, override: ?[]const u8) []const u8 {
+    if (override) |p| return p;
+    const candidates = [_][]const u8{
+        "../zfold/zig-out/bin/zfold",
+        "/Users/n283t/ghq/github.com/N283T/zfold/zig-out/bin/zfold",
+    };
+    for (candidates) |cand| {
+        if (std.Io.Dir.cwd().access(io, cand, .{})) |_| {
+            return cand;
+        } else |_| {}
+    }
+    return "zfold";
+}
+
+/// Neural loop completion bridge: detects missing protein loops from `SEQRES`/`_entity_poly_seq`,
+/// delegates full-atom diffusion inpainting to `zfold --inpaint` (PATCHR++ TCD + LRD + junction relax),
+/// and merges the rebuilt loops + smooth boundary junctions back into `work` with all retained
+/// experimental HETATM ligands, cofactors, metals, nucleic acids, and waters preserved untouched.
+fn inpaintLoopsWithZfold(
+    allocator: Allocator,
+    io: std.Io,
+    work: *std.ArrayListUnmanaged(WorkRes),
+    meta: *const seqres.FileMetadata,
+    cfg: FixConfig,
+    report: *FixReport,
+) !void {
+    const ChainPlan = struct {
+        cseq: *const seqres.ChainSeq,
+        cid: []const u8,
+        poly_idx: []usize,
+        spans: []seqres.MissingSpan,
+        seq_lo: usize,
+        seq_hi: usize,
+        obs_to_seq: []?usize, // for each obs_k in 0..poly_idx.len, corresponding sq_i in cseq
+        has_qualifying: bool,
+
+        fn deinit(self: *@This(), alloc: Allocator) void {
+            alloc.free(self.poly_idx);
+            alloc.free(self.spans);
+            alloc.free(self.obs_to_seq);
+        }
+    };
+
+    var plans: std.ArrayListUnmanaged(ChainPlan) = .empty;
+    defer {
+        for (plans.items) |*p| p.deinit(allocator);
+        plans.deinit(allocator);
+    }
+
+    var any_qualifying = false;
+    for (meta.sequences) |*cseq| {
+        const cid = cseq.chainSlice();
+        var poly_idx_l: std.ArrayListUnmanaged(usize) = .empty;
+        errdefer poly_idx_l.deinit(allocator);
+        var obs_names: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer obs_names.deinit(allocator);
+
+        for (work.items, 0..) |*wr, wi| {
+            if (std.mem.eql(u8, wr.chainSlice(), cid)) {
+                if (templates.lookupTemplate(wr.compSlice())) |tmpl| {
+                    if (tmpl.is_protein) {
+                        try poly_idx_l.append(allocator, wi);
+                        try obs_names.append(allocator, wr.compSlice());
+                    }
+                }
+            }
+        }
+        if (poly_idx_l.items.len == 0) {
+            poly_idx_l.deinit(allocator);
+            continue;
+        }
+
+        const spans = try seqres.findMissingSpans(allocator, cseq, obs_names.items);
+        errdefer allocator.free(spans);
+
+        var has_q = false;
+        for (spans) |sp| {
+            if (sp.is_terminal and cfg.skip_terminal_loops) continue;
+            const ll = sp.seq_end - sp.seq_start;
+            if (ll > 0 and ll <= cfg.max_loop_len) {
+                has_q = true;
+                break;
+            }
+        }
+        if (has_q) any_qualifying = true;
+
+        var seq_lo: usize = 0;
+        var seq_hi: usize = cseq.residues.len;
+        if (cfg.skip_terminal_loops and spans.len > 0) {
+            if (spans[0].is_terminal and spans[0].seq_start == 0) {
+                seq_lo = spans[0].seq_end;
+            }
+            const last_sp = spans[spans.len - 1];
+            if (last_sp.is_terminal and last_sp.seq_end == cseq.residues.len) {
+                seq_hi = last_sp.seq_start;
+            }
+        }
+        if (seq_lo >= seq_hi) {
+            poly_idx_l.deinit(allocator);
+            allocator.free(spans);
+            continue;
+        }
+
+        // Reconstruct obs_k -> seq index mapping from spans
+        const obs_to_seq = try allocator.alloc(?usize, poly_idx_l.items.len);
+        @memset(obs_to_seq, null);
+        {
+            var cur_seq: usize = 0;
+            var cur_obs: usize = 0;
+            for (spans) |sp| {
+                const seg_seq = sp.seq_start - cur_seq;
+                const seg_obs = if (sp.insert_before >= cur_obs) sp.insert_before - cur_obs else 0;
+                const n_m = @min(seg_seq, seg_obs);
+                for (0..n_m) |k| {
+                    if (cur_obs + k < obs_to_seq.len) obs_to_seq[cur_obs + k] = cur_seq + k;
+                }
+                cur_seq = sp.seq_end;
+                cur_obs = sp.insert_before;
+            }
+            const tail_seq = cseq.residues.len - cur_seq;
+            const tail_obs = if (obs_to_seq.len >= cur_obs) obs_to_seq.len - cur_obs else 0;
+            const n_m = @min(tail_seq, tail_obs);
+            for (0..n_m) |k| {
+                if (cur_obs + k < obs_to_seq.len) obs_to_seq[cur_obs + k] = cur_seq + k;
+            }
+        }
+
+        try plans.append(allocator, .{
+            .cseq = cseq,
+            .cid = cid,
+            .poly_idx = try poly_idx_l.toOwnedSlice(allocator),
+            .spans = spans,
+            .seq_lo = seq_lo,
+            .seq_hi = seq_hi,
+            .obs_to_seq = obs_to_seq,
+            .has_qualifying = has_q,
+        });
+    }
+
+    if (!any_qualifying or plans.items.len == 0) return;
+
+    // Build colon-separated target 1-letter sequence string & temporary protein-only template model
+    var seq_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer seq_buf.deinit(allocator);
+
+    var tmpl_work: std.ArrayListUnmanaged(WorkRes) = .empty;
+    defer {
+        for (tmpl_work.items) |*tw| tw.deinit(allocator);
+        tmpl_work.deinit(allocator);
+    }
+
+    for (plans.items, 0..) |p, pi| {
+        if (pi > 0) try seq_buf.append(allocator, ':');
+        for (p.seq_lo..p.seq_hi) |sq_i| {
+            const raw_nm = p.cseq.resSlice(sq_i);
+            const norm = templates.lookupSubstitution(raw_nm) orelse raw_nm;
+            const aa1: u8 = if (templates.lookupTemplate(norm)) |t| t.code1 else 'A';
+            try seq_buf.append(allocator, aa1);
+        }
+        const tmp_cid_ch: [1]u8 = .{@as(u8, 'A') + @as(u8, @intCast(pi % 26))};
+        for (p.poly_idx) |wi| {
+            const src = &work.items[wi];
+            var copy = WorkRes{
+                .seq_id = src.seq_id,
+                .entity_type = .polymer,
+            };
+            copy.setComp(src.compSlice());
+            copy.setChain(&tmp_cid_ch);
+            for (src.atoms.items) |a| {
+                if (!a.is_hydrogen) {
+                    try copy.atoms.append(allocator, a);
+                    try copy.is_new.append(allocator, false);
+                }
+            }
+            try tmpl_work.append(allocator, copy);
+        }
+    }
+
+    const tmp_in = "/tmp/zfixer_inpaint_in.cif";
+    const tmp_out = "/tmp/zfixer_inpaint_out.cif";
+    defer {
+        std.Io.Dir.cwd().deleteFile(io, tmp_in) catch {};
+        std.Io.Dir.cwd().deleteFile(io, tmp_out) catch {};
+    }
+
+    {
+        var tmpl_mdl = try buildZhydModel(allocator, tmpl_work.items);
+        defer tmpl_mdl.deinit();
+        try writer.writeStructure(io, tmp_in, &tmpl_mdl, &.{}, .{});
+    }
+
+    const zfold_exe = resolveZfoldBinary(io, cfg.zfold_bin);
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.appendSlice(allocator, &.{
+        zfold_exe,
+        "--model",
+        cfg.zfold_model,
+        "--quant",
+        cfg.zfold_quant,
+        "--sequence",
+        seq_buf.items,
+        "--inpaint",
+        tmp_in,
+        "-o",
+        tmp_out,
+    });
+    var steps_buf: [16]u8 = undefined;
+    if (cfg.zfold_steps) |st| {
+        const s_str = try std.fmt.bufPrint(&steps_buf, "{d}", .{st});
+        try argv.appendSlice(allocator, &.{ "--steps", s_str });
+    }
+    if (cfg.quiet) {
+        try argv.append(allocator, "--quiet");
+    }
+
+    if (!cfg.quiet) {
+        std.debug.print("  [zfold-inpaint] Invoking {s} (--model {s} --quant {s}) for neural loop completion...\n", .{
+            zfold_exe, cfg.zfold_model, cfg.zfold_quant,
+        });
+    }
+
+    const proc = try std.process.run(allocator, io, .{ .argv = argv.items });
+    defer allocator.free(proc.stdout);
+    defer allocator.free(proc.stderr);
+
+    const ok = switch (proc.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!ok) {
+        if (!cfg.quiet and proc.stderr.len > 0) {
+            std.debug.print("{s}\n", .{proc.stderr});
+        }
+        return error.ZfoldInpaintFailed;
+    }
+
+    // Parse zfold inpainted output mmCIF
+    const out_raw = try zhyd.run.readFile(allocator, tmp_out);
+    defer allocator.free(out_raw);
+    var doc = try zhyd.cif.readString(allocator, out_raw);
+    defer doc.deinit();
+    if (doc.blocks.items.len == 0) return error.EmptyZfoldOutput;
+    var z_entries = try zhyd.mmcif.parseModelsFromBlock(allocator, &doc.blocks.items[0], .{ .specific = 1 });
+    defer z_entries.deinit(allocator);
+    if (z_entries.items.len == 0) return error.EmptyZfoldOutput;
+    var z_mdl = z_entries.items[0].model;
+    defer z_mdl.deinit();
+    for (z_entries.items[1..]) |*me| me.deinit();
+
+    // Helper: fetch slice of z_mdl residues belonging to plan index `pi` (chain 'A' + pi)
+    const getZChain = struct {
+        fn find(mdl: *const zhyd.model.Model, pi: usize) ?[]const zhyd.model.Residue {
+            const want: [1]u8 = .{@as(u8, 'A') + @as(u8, @intCast(pi % 26))};
+            for (mdl.chains.items) |ch| {
+                const cid = if (ch.authSlice().len > 0) ch.authSlice() else ch.labelSlice();
+                if (std.mem.eql(u8, cid, &want)) {
+                    return mdl.residues.items[ch.residue_start..ch.residue_end];
+                }
+            }
+            if (pi < mdl.chains.items.len) {
+                const ch = mdl.chains.items[pi];
+                return mdl.residues.items[ch.residue_start..ch.residue_end];
+            }
+            return null;
+        }
+    }.find;
+
+    // 1. Update observed residues on rebuilt chains with PATCHR++ boundary coordinates + any missing sidechain heavy atoms
+    for (plans.items, 0..) |p, pi| {
+        if (!p.has_qualifying) continue;
+        const z_res_list = getZChain(&z_mdl, pi) orelse continue;
+
+        for (p.poly_idx, 0..) |wi, obs_k| {
+            const sq_i = p.obs_to_seq[obs_k] orelse continue;
+            if (sq_i < p.seq_lo or sq_i >= p.seq_hi) continue;
+            const zi = sq_i - p.seq_lo;
+            if (zi >= z_res_list.len) continue;
+            const z_res = z_res_list[zi];
+            const z_atoms = z_mdl.residueAtoms(z_res);
+            const wr = &work.items[wi];
+
+            for (z_atoms) |za| {
+                if (za.is_hydrogen) continue;
+                if (wr.findAtom(za.nameSlice())) |existing_i| {
+                    // Core atoms were pinned to 0.0000 A by PATCHR++; ±3 junction atoms carry LRD + relax refinement
+                    wr.atoms.items[existing_i].pos = za.pos;
+                } else {
+                    // Missing sidechain heavy atom predicted directly by neural diffusion!
+                    var a_new = za;
+                    a_new.occupancy = 1.0;
+                    try wr.atoms.append(allocator, a_new);
+                    try wr.is_new.append(allocator, false);
+                    report.n_missing_heavy_atoms_added += 1;
+                }
+            }
+        }
+    }
+
+    // 2. Single-pass rebuild of `work` inserting all missing loop residues from `z_mdl` cleanly
+    var new_work: std.ArrayListUnmanaged(WorkRes) = .empty;
+    errdefer {
+        for (new_work.items) |*nw| nw.deinit(allocator);
+        new_work.deinit(allocator);
+    }
+
+    const buildFromZRes = struct {
+        fn make(
+            alloc: Allocator,
+            mdl: *const zhyd.model.Model,
+            z_res: zhyd.model.Residue,
+            cid: []const u8,
+            seq_id: i32,
+        ) !WorkRes {
+            var nr = WorkRes{
+                .seq_id = seq_id,
+                .entity_type = .polymer,
+            };
+            nr.setComp(z_res.compIdSlice());
+            nr.setChain(cid);
+            for (mdl.residueAtoms(z_res)) |za| {
+                if (za.is_hydrogen) continue;
+                var a = za;
+                a.occupancy = 1.0;
+                try nr.atoms.append(alloc, a);
+                try nr.is_new.append(alloc, false);
+            }
+            return nr;
+        }
+    }.make;
+
+    for (work.items, 0..) |wr, wi| {
+        // Check if any qualifying span inserts right BEFORE `wi`
+        for (plans.items, 0..) |p, pi| {
+            if (!p.has_qualifying) continue;
+            const z_res_list = getZChain(&z_mdl, pi) orelse continue;
+            for (p.spans) |sp| {
+                if (sp.is_terminal and cfg.skip_terminal_loops) continue;
+                const ll = sp.seq_end - sp.seq_start;
+                if (ll == 0 or ll > cfg.max_loop_len) continue;
+                if (sp.insert_before < p.poly_idx.len and p.poly_idx[sp.insert_before] == wi) {
+                    const base_seq: i32 = if (sp.insert_before > 0)
+                        work.items[p.poly_idx[sp.insert_before - 1]].seq_id + 1
+                    else
+                        work.items[wi].seq_id - @as(i32, @intCast(ll));
+
+                    for (sp.seq_start..sp.seq_end, 0..) |sq_i, k| {
+                        if (sq_i < p.seq_lo or sq_i >= p.seq_hi) continue;
+                        const zi = sq_i - p.seq_lo;
+                        if (zi >= z_res_list.len) continue;
+                        const nr = try buildFromZRes(allocator, &z_mdl, z_res_list[zi], p.cid, base_seq + @as(i32, @intCast(k)));
+                        try new_work.append(allocator, nr);
+                        report.n_missing_residues_added += 1;
+                    }
+                    report.n_missing_loops_built += 1;
+                }
+            }
+        }
+
+        // Move existing residue `wr` into `new_work`
+        try new_work.append(allocator, wr);
+
+        // Check if any qualifying C-terminal span inserts right AFTER `wi`
+        for (plans.items, 0..) |p, pi| {
+            if (!p.has_qualifying) continue;
+            const z_res_list = getZChain(&z_mdl, pi) orelse continue;
+            if (p.poly_idx.len == 0 or p.poly_idx[p.poly_idx.len - 1] != wi) continue;
+            for (p.spans) |sp| {
+                if (sp.is_terminal and cfg.skip_terminal_loops) continue;
+                const ll = sp.seq_end - sp.seq_start;
+                if (ll == 0 or ll > cfg.max_loop_len) continue;
+                if (sp.insert_before >= p.poly_idx.len) {
+                    const base_seq = work.items[wi].seq_id + 1;
+                    for (sp.seq_start..sp.seq_end, 0..) |sq_i, k| {
+                        if (sq_i < p.seq_lo or sq_i >= p.seq_hi) continue;
+                        const zi = sq_i - p.seq_lo;
+                        if (zi >= z_res_list.len) continue;
+                        const nr = try buildFromZRes(allocator, &z_mdl, z_res_list[zi], p.cid, base_seq + @as(i32, @intCast(k)));
+                        try new_work.append(allocator, nr);
+                        report.n_missing_residues_added += 1;
+                    }
+                    report.n_missing_loops_built += 1;
+                }
+            }
+        }
+    }
+
+    // Transfer ownership cleanly (items were moved by value into new_work)
+    work.deinit(allocator);
+    work.* = new_work;
+    report.used_zfold_inpaint = true;
 }
 
 fn buildMissingLoops(

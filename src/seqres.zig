@@ -293,7 +293,8 @@ pub const MissingSpan = struct {
 };
 
 /// Align observed polymer residue names `obs` (`len = M`) onto full SEQRES `seq` (`len = N`)
-/// via Gotoh affine-gap global alignment, returning all missing residue spans (`MissingSpan`).
+/// via semi-global 3-state Gotoh affine-gap alignment (free N/C-terminal missing tails in `obs`,
+/// exact 3-state traceback `M`/`E`/`F`), returning all missing residue spans (`MissingSpan`).
 pub fn findMissingSpans(
     allocator: Allocator,
     seq: *const ChainSeq,
@@ -303,35 +304,45 @@ pub fn findMissingSpans(
     const M = obs_names.len;
     if (N == 0 or M == 0 or M >= N) return try allocator.alloc(MissingSpan, 0);
 
-    // Gotoh affine-gap DP (gap_open = -10, gap_ext = -1, match = +6, mismatch = -3)
+    // Semi-global 3-state Gotoh affine-gap DP:
+    //   match = +6, mismatch = -4, internal gap_open = -12, gap_ext = -1
+    //   N-term and C-term missing tails in `obs` (gaps in `obs` at j=0 or j=M) are FREE (cost 0),
+    //   preventing terminal residues from spuriously jumping into repeated residues in missing tails.
     const rows = N + 1;
     const cols = M + 1;
-    const neg_inf: i32 = -1_000_000;
-    const H = try allocator.alloc(i32, rows * cols);
-    defer allocator.free(H);
-    const E = try allocator.alloc(i32, rows * cols); // gap in obs (missing residue from seq)
-    defer allocator.free(E);
-    const F = try allocator.alloc(i32, rows * cols); // gap in seq
-    defer allocator.free(F);
-    const tb = try allocator.alloc(u8, rows * cols); // 0=diag, 1=up (missing in obs), 2=left (extra in obs)
-    defer allocator.free(tb);
+    const neg_inf: i32 = -1_000_000_000;
+    const gap_open: i32 = -12;
+    const gap_ext: i32 = -1;
 
-    for (0..rows * cols) |k| {
-        H[k] = neg_inf;
-        E[k] = neg_inf;
-        F[k] = neg_inf;
-        tb[k] = 0;
-    }
-    H[0] = 0;
+    const M_dp = try allocator.alloc(i32, rows * cols);
+    defer allocator.free(M_dp);
+    const E_dp = try allocator.alloc(i32, rows * cols); // gap in obs (missing residue from seq, vertical)
+    defer allocator.free(E_dp);
+    const F_dp = try allocator.alloc(i32, rows * cols); // gap in seq (extra residue in obs, horizontal)
+    defer allocator.free(F_dp);
+    const tb_m = try allocator.alloc(u8, rows * cols); // 0=M, 1=E, 2=F
+    defer allocator.free(tb_m);
+    const tb_e = try allocator.alloc(u8, rows * cols); // 0=open from M, 1=extend E
+    defer allocator.free(tb_e);
+    const tb_f = try allocator.alloc(u8, rows * cols); // 0=open from M, 2=extend F
+    defer allocator.free(tb_f);
+
+    @memset(M_dp, neg_inf);
+    @memset(E_dp, neg_inf);
+    @memset(F_dp, neg_inf);
+    @memset(tb_m, 0);
+    @memset(tb_e, 0);
+    @memset(tb_f, 0);
+
+    M_dp[0] = 0;
+    // Free N-terminal missing tail in obs (col j=0)
     for (1..rows) |i| {
-        E[i * cols] = -10 - @as(i32, @intCast(i - 1));
-        H[i * cols] = E[i * cols];
-        tb[i * cols] = 1;
+        E_dp[i * cols + 0] = 0;
+        tb_e[i * cols + 0] = if (i == 1) 0 else 1;
     }
     for (1..cols) |j| {
-        F[j] = -10 - @as(i32, @intCast(j - 1));
-        H[j] = F[j];
-        tb[j] = 2;
+        F_dp[0 * cols + j] = gap_open + gap_ext * @as(i32, @intCast(j - 1));
+        tb_f[0 * cols + j] = if (j == 1) 0 else 2;
     }
 
     for (1..rows) |i| {
@@ -339,46 +350,98 @@ pub fn findMissingSpans(
         const s_norm = templates.lookupSubstitution(s_raw) orelse s_raw;
         for (1..cols) |j| {
             const idx = i * cols + j;
+            const up = (i - 1) * cols + j;
+            const lf = i * cols + (j - 1);
+            const dg = (i - 1) * cols + (j - 1);
+
             const o_raw = obs_names[j - 1];
             const o_norm = templates.lookupSubstitution(o_raw) orelse o_raw;
-            const sc: i32 = if (std.mem.eql(u8, s_norm, o_norm)) 6 else -3;
-            const diag = H[(i - 1) * cols + (j - 1)] + sc;
-            const e_open = H[(i - 1) * cols + j] - 10;
-            const e_ext = E[(i - 1) * cols + j] - 1;
-            E[idx] = @max(e_open, e_ext);
-            const f_open = H[i * cols + (j - 1)] - 10;
-            const f_ext = F[i * cols + (j - 1)] - 1;
-            F[idx] = @max(f_open, f_ext);
+            const sc: i32 = if (std.mem.eql(u8, s_norm, o_norm)) 6 else -4;
 
-            if (diag >= E[idx] and diag >= F[idx]) {
-                H[idx] = diag;
-                tb[idx] = 0;
-            } else if (E[idx] >= F[idx]) {
-                H[idx] = E[idx];
-                tb[idx] = 1;
+            // E(i, j): gap in obs (missing residue from SEQRES)
+            const e_open = M_dp[up] + gap_open;
+            const e_ext = E_dp[up] + gap_ext;
+            if (e_ext >= e_open) {
+                E_dp[idx] = e_ext;
+                tb_e[idx] = 1;
             } else {
-                H[idx] = F[idx];
-                tb[idx] = 2;
+                E_dp[idx] = e_open;
+                tb_e[idx] = 0;
             }
+
+            // F(i, j): gap in seq
+            const f_open = M_dp[lf] + gap_open;
+            const f_ext = F_dp[lf] + gap_ext;
+            if (f_ext >= f_open) {
+                F_dp[idx] = f_ext;
+                tb_f[idx] = 2;
+            } else {
+                F_dp[idx] = f_open;
+                tb_f[idx] = 0;
+            }
+
+            // M(i, j): match/mismatch
+            var best_prev = M_dp[dg];
+            var best_st: u8 = 0;
+            if (E_dp[dg] > best_prev) {
+                best_prev = E_dp[dg];
+                best_st = 1;
+            }
+            if (F_dp[dg] > best_prev) {
+                best_prev = F_dp[dg];
+                best_st = 2;
+            }
+            M_dp[idx] = best_prev + sc;
+            tb_m[idx] = best_st;
         }
     }
 
-    // Backtrack: map each seq position `i` to matched obs position or `null`
+    // Semi-global ending: free C-terminal missing tail in `obs` -> pick best end row `best_i` at col `M`!
+    var best_score: i32 = neg_inf;
+    var best_i: usize = N;
+    var state: u8 = 0;
+    for (1..rows) |i| {
+        const idx = i * cols + M;
+        if (M_dp[idx] > best_score) {
+            best_score = M_dp[idx];
+            best_i = i;
+            state = 0;
+        }
+        if (F_dp[idx] > best_score) {
+            best_score = F_dp[idx];
+            best_i = i;
+            state = 2;
+        }
+    }
+    // Also consider ending in E at (N, M) in case obs is empty-like
+    if (E_dp[N * cols + M] > best_score) {
+        best_score = E_dp[N * cols + M];
+        best_i = N;
+        state = 1;
+    }
+
+    // Backtrack from (best_i, M) using exact 3-state Gotoh traceback!
     const seq_to_obs = try allocator.alloc(?usize, N);
     defer allocator.free(seq_to_obs);
     @memset(seq_to_obs, null);
-    var ci = N;
+    var ci = best_i;
     var cj = M;
     while (ci > 0 or cj > 0) {
-        const dir = tb[ci * cols + cj];
-        if (ci > 0 and cj > 0 and dir == 0) {
+        const idx = ci * cols + cj;
+        if (state == 0) {
+            const prev_st = tb_m[idx];
             seq_to_obs[ci - 1] = cj - 1;
             ci -= 1;
             cj -= 1;
-        } else if (ci > 0 and (cj == 0 or dir == 1)) {
+            state = prev_st;
+        } else if (state == 1) {
+            const prev_st = tb_e[idx];
             ci -= 1;
+            state = prev_st;
         } else {
+            const prev_st = tb_f[idx];
             cj -= 1;
+            state = prev_st;
         }
     }
 
@@ -431,4 +494,19 @@ test "parsePdbMetadata and findMissingSpans detect internal loop and terminal ta
     try std.testing.expectEqual(@as(usize, 3), spans[1].insert_before);
     try std.testing.expectEqual(@as(usize, 4), spans[1].seq_start);
     try std.testing.expectEqual(@as(usize, 6), spans[1].seq_end);
+
+    // Regression test: C-terminal missing tail containing repeated residues must stay a single terminal span
+    const pdb2 =
+        \\SEQRES   1 A   12  ALA GLY SER THR LYS VAL PRO ALA LYS ALA VAL GLN
+        \\
+    ;
+    var meta2 = try parsePdbMetadata(allocator, pdb2);
+    defer meta2.deinit();
+    const obs2 = [_][]const u8{ "ALA", "GLY", "SER", "THR", "LYS", "VAL" };
+    const spans2 = try findMissingSpans(allocator, &meta2.sequences[0], &obs2);
+    defer allocator.free(spans2);
+    try std.testing.expectEqual(@as(usize, 1), spans2.len);
+    try std.testing.expect(spans2[0].is_terminal);
+    try std.testing.expectEqual(@as(usize, 6), spans2[0].seq_start);
+    try std.testing.expectEqual(@as(usize, 12), spans2[0].seq_end);
 }
