@@ -310,21 +310,75 @@ pub fn relaxAddedAtoms(
         try bonded_pairs.put((lo << 32) | hi, {});
     }
 
-    // Pre-collect nearby fixed/active atoms within 8 A of any movable atom for fast clash loops
-    var near_atoms: std.ArrayList(usize) = .empty;
-    defer near_atoms.deinit(allocator);
-    for (0..N) |j| {
-        if (movable[j]) {
-            try near_atoms.append(allocator, j);
-            continue;
-        }
-        for (active.items) |ai| {
-            if (distSq(coords[ai], coords[j]) < 64.0) {
-                try near_atoms.append(allocator, j);
-                break;
+    // Build O(N) 3D spatial hash grid (6.0 A cells) to construct a per-active-atom Verlet neighbor list
+    // (skin = 6.0 A vs clash cutoff = 2.6 A), eliminating O(M*N) scans & inner-loop hashmap lookups!
+    var bmin = Vec3{ std.math.inf(f64), std.math.inf(f64), std.math.inf(f64) };
+    var bmax = Vec3{ -std.math.inf(f64), -std.math.inf(f64), -std.math.inf(f64) };
+    for (coords) |p| {
+        bmin[0] = @min(bmin[0], p[0]);
+        bmin[1] = @min(bmin[1], p[1]);
+        bmin[2] = @min(bmin[2], p[2]);
+        bmax[0] = @max(bmax[0], p[0]);
+        bmax[1] = @max(bmax[1], p[1]);
+        bmax[2] = @max(bmax[2], p[2]);
+    }
+
+    const cell_sz: f64 = 6.0;
+    const skin_sq: f64 = 36.0; // 6.0 A Verlet neighbor list radius
+    const CellCoord = struct { cx: i32, cy: i32, cz: i32 };
+
+    // Sparse spatial hash map (cell coord -> list of atom indices) so even huge/sparse boxes use O(N) memory!
+    var cell_map = std.AutoHashMap(CellCoord, std.ArrayListUnmanaged(usize)).init(allocator);
+    defer {
+        var it = cell_map.valueIterator();
+        while (it.next()) |lst| lst.deinit(allocator);
+        cell_map.deinit();
+    }
+
+    for (coords, 0..) |p, idx| {
+        const key = CellCoord{
+            .cx = @intFromFloat(@floor((p[0] - bmin[0]) / cell_sz)),
+            .cy = @intFromFloat(@floor((p[1] - bmin[1]) / cell_sz)),
+            .cz = @intFromFloat(@floor((p[2] - bmin[2]) / cell_sz)),
+        };
+        const gop = try cell_map.getOrPut(key);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try gop.value_ptr.append(allocator, idx);
+    }
+
+    const nbr_starts = try allocator.alloc(usize, active.items.len + 1);
+    defer allocator.free(nbr_starts);
+    var nbr_indices: std.ArrayListUnmanaged(usize) = .empty;
+    defer nbr_indices.deinit(allocator);
+
+    for (active.items, 0..) |ai, k| {
+        nbr_starts[k] = nbr_indices.items.len;
+        const pa = coords[ai];
+        const gx: i32 = @intFromFloat(@floor((pa[0] - bmin[0]) / cell_sz));
+        const gy: i32 = @intFromFloat(@floor((pa[1] - bmin[1]) / cell_sz));
+        const gz: i32 = @intFromFloat(@floor((pa[2] - bmin[2]) / cell_sz));
+
+        var dx: i32 = -1;
+        while (dx <= 1) : (dx += 1) {
+            var dy: i32 = -1;
+            while (dy <= 1) : (dy += 1) {
+                var dz: i32 = -1;
+                while (dz <= 1) : (dz += 1) {
+                    if (cell_map.get(.{ .cx = gx + dx, .cy = gy + dy, .cz = gz + dz })) |lst| {
+                        for (lst.items) |j| {
+                            if (j == ai) continue;
+                            if (distSq(pa, coords[j]) >= skin_sq) continue;
+                            const lo: u64 = @min(ai, j);
+                            const hi: u64 = @max(ai, j);
+                            if (bonded_pairs.contains((lo << 32) | hi)) continue;
+                            try nbr_indices.append(allocator, j);
+                        }
+                    }
+                }
             }
         }
     }
+    nbr_starts[active.items.len] = nbr_indices.items.len;
 
     const grad = try allocator.alloc(Vec3, N);
     defer allocator.free(grad);
@@ -346,14 +400,11 @@ pub fn relaxAddedAtoms(
             if (movable[b.j]) grad[b.j] = sub(grad[b.j], g);
         }
 
-        // 2. Soft steric repulsion on non-bonded pairs < clash_d0
-        for (active.items) |ai| {
+        // 2. Soft steric repulsion over pre-filtered Verlet neighbor list (zero hashmap lookups!)
+        for (active.items, 0..) |ai, k| {
             const pa = coords[ai];
-            for (near_atoms.items) |j| {
-                if (j == ai) continue;
-                const lo: u64 = @min(ai, j);
-                const hi: u64 = @max(ai, j);
-                if (bonded_pairs.contains((lo << 32) | hi)) continue;
+            const nbrs = nbr_indices.items[nbr_starts[k]..nbr_starts[k + 1]];
+            for (nbrs) |j| {
                 const diff = sub(pa, coords[j]);
                 const d2 = normSq(diff);
                 if (d2 >= clash_d0_sq) continue;

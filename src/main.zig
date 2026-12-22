@@ -8,9 +8,20 @@ const usage_text =
     \\
     \\USAGE:
     \\  zfixer <input.pdb|input.cif|input.pdb.gz|input.cif.gz> -o <output.pdb|output.cif> [OPTIONS]
+    \\  zfixer --batch <dir|list.txt|list.csv> --out-dir <out_dir> [OPTIONS]
     \\
     \\OPTIONS:
     \\  -o, --out PATH              Output repaired structure (.cif or .pdb, default: fixed.cif)
+    \\      --batch PATH            Batch input (directory, .txt/.csv/.tsv manifest, or file; repeatable)
+    \\      --out-dir DIR           Output directory for batch mode (default: fixed_out)
+    \\      --out-format FMT        Output format for batch mode: cif (default) or pdb
+    \\      --no-write              Batch audit/validate-only mode (do not write repaired structures)
+    \\  -r, --recursive             Recursively scan subdirectories in batch mode
+    \\  -j, --threads N             Worker threads for batch mode (default: auto CPU count; 1 for zfold)
+    \\      --limit N               Process at most N files in batch mode
+    \\      --skip-existing         Skip files whose output already exists in --out-dir (alias: --resume)
+    \\      --fail-fast             Stop batch workers immediately on first error
+    \\      --summary-csv PATH      Write per-structure batch metrics CSV (default: <out-dir>/summary.csv)
     \\      --model N               Model number to extract from multi-model files (default: 1)
     \\      --keep-chains A,B       Keep only the specified comma-separated chain IDs
     \\      --remove-chains C,D     Remove the specified comma-separated chain IDs
@@ -65,8 +76,19 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    var input_path: ?[]const u8 = null;
+    var positional_inputs: std.ArrayListUnmanaged([]const u8) = .empty;
+    var batch_inputs: std.ArrayListUnmanaged([]const u8) = .empty;
+    var batch_mode = false;
     var out_path: []const u8 = "fixed.cif";
+    var out_dir: []const u8 = "fixed_out";
+    var out_format: zfixer.batch.OutFormat = .cif;
+    var write_outputs = true;
+    var recursive = false;
+    var skip_existing = false;
+    var fail_fast = false;
+    var limit: ?usize = null;
+    var n_threads: u32 = 0;
+    var summary_csv: ?[]const u8 = null;
     var json_path: ?[]const u8 = null;
     var cfg = zfixer.fixer.FixConfig{};
     var keep_chains_list: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -92,6 +114,34 @@ pub fn main(init: std.process.Init) !void {
             return;
         } else if (std.mem.eql(u8, a, "-o") or std.mem.eql(u8, a, "--out")) {
             out_path = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--batch")) {
+            batch_mode = true;
+            try batch_inputs.append(arena, nextVal(args, &i, a));
+        } else if (std.mem.eql(u8, a, "--out-dir")) {
+            out_dir = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--out-format")) {
+            const v = nextVal(args, &i, a);
+            if (std.ascii.eqlIgnoreCase(v, "cif") or std.ascii.eqlIgnoreCase(v, "mmcif")) {
+                out_format = .cif;
+            } else if (std.ascii.eqlIgnoreCase(v, "pdb")) {
+                out_format = .pdb;
+            } else fail("invalid --out-format '{s}' (want cif or pdb)", .{v});
+        } else if (std.mem.eql(u8, a, "--no-write") or std.mem.eql(u8, a, "--validate-only")) {
+            write_outputs = false;
+        } else if (std.mem.eql(u8, a, "-r") or std.mem.eql(u8, a, "--recursive")) {
+            recursive = true;
+        } else if (std.mem.eql(u8, a, "-j") or std.mem.eql(u8, a, "--threads")) {
+            const v = nextVal(args, &i, a);
+            n_threads = std.fmt.parseInt(u32, v, 10) catch fail("invalid --threads '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--limit")) {
+            const v = nextVal(args, &i, a);
+            limit = std.fmt.parseInt(usize, v, 10) catch fail("invalid --limit '{s}'", .{v});
+        } else if (std.mem.eql(u8, a, "--skip-existing") or std.mem.eql(u8, a, "--resume")) {
+            skip_existing = true;
+        } else if (std.mem.eql(u8, a, "--fail-fast")) {
+            fail_fast = true;
+        } else if (std.mem.eql(u8, a, "--summary-csv")) {
+            summary_csv = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--model")) {
             const v = nextVal(args, &i, a);
             cfg.model_num = std.fmt.parseInt(u32, v, 10) catch fail("invalid --model '{s}'", .{v});
@@ -187,16 +237,104 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, a, "-q") or std.mem.eql(u8, a, "--quiet")) {
             cfg.quiet = true;
         } else if (!std.mem.startsWith(u8, a, "-")) {
-            input_path = a;
+            try positional_inputs.append(arena, a);
         } else {
             fail("unknown option '{s}' (see --help)", .{a});
         }
     }
 
-    const in_path = input_path orelse fail("missing input file (see --help)", .{});
     cfg.keep_chains = keep_chains_list.items;
     cfg.remove_chains = remove_chains_list.items;
     cfg.mutations = mut_list.items;
+
+    // Auto-enable batch mode if --batch was passed, multiple positional inputs were given,
+    // or a single positional input is a directory or manifest file (.txt/.lst/.csv/.tsv).
+    if (!batch_mode) {
+        if (positional_inputs.items.len > 1) {
+            batch_mode = true;
+        } else if (positional_inputs.items.len == 1) {
+            const p0 = positional_inputs.items[0];
+            if (std.Io.Dir.cwd().openDir(io, p0, .{ .iterate = true })) |d_open| {
+                var d = d_open;
+                d.close(io);
+                batch_mode = true;
+            } else |_| {
+                if (std.ascii.endsWithIgnoreCase(p0, ".txt") or
+                    std.ascii.endsWithIgnoreCase(p0, ".lst") or
+                    std.ascii.endsWithIgnoreCase(p0, ".list") or
+                    std.ascii.endsWithIgnoreCase(p0, ".csv") or
+                    std.ascii.endsWithIgnoreCase(p0, ".tsv"))
+                {
+                    batch_mode = true;
+                }
+            }
+        }
+    }
+
+    if (batch_mode) {
+        for (positional_inputs.items) |p| try batch_inputs.append(arena, p);
+        if (batch_inputs.items.len == 0) fail("batch mode requires at least one input directory, manifest, or file", .{});
+
+        const effective_csv: ?[]const u8 = if (summary_csv) |sc|
+            sc
+        else if (write_outputs)
+            try std.fs.path.join(arena, &.{ out_dir, "summary.csv" })
+        else
+            null;
+
+        var bsum = zfixer.batch.runBatch(gpa, io, .{
+            .inputs = batch_inputs.items,
+            .out_dir = out_dir,
+            .out_format = out_format,
+            .write_outputs = write_outputs,
+            .recursive = recursive,
+            .skip_existing = skip_existing,
+            .fail_fast = fail_fast,
+            .limit = limit,
+            .n_threads = n_threads,
+            .summary_csv = effective_csv,
+            .summary_json = json_path,
+            .fix_cfg = cfg,
+            .quiet = cfg.quiet,
+        }) catch |err| fail("batch failed: {s}", .{@errorName(err)});
+        defer bsum.deinit();
+
+        if (json_path) |jp| {
+            try zfixer.batch.writeJsonSummary(io, jp, build_options.version, &bsum);
+        }
+
+        if (!cfg.quiet) {
+            std.debug.print("zfixer {s} batch: {d} files ({d} ok, {d} skipped, {d} failed) in {d:.1} ms ({d:.1} struct/s, {d} threads)\n", .{
+                build_options.version,
+                bsum.files.len,
+                bsum.n_ok,
+                bsum.n_skipped,
+                bsum.n_failed,
+                bsum.wall_ms,
+                bsum.throughputPerSec(),
+                bsum.threads_used,
+            });
+            std.debug.print("  Totals:  {d} atoms | +{d} hydrogens | {d} loops (+{d} res) | +{d} HOH", .{
+                bsum.total_atoms,
+                bsum.total_hydrogens,
+                bsum.total_loops,
+                bsum.total_residues_added,
+                bsum.total_solvent_waters,
+            });
+            if (cfg.validate_poses) {
+                std.debug.print(" | PoseBusters: {d}/{d} ligands PB-valid", .{
+                    bsum.total_pb_valid, bsum.total_ligands,
+                });
+            }
+            std.debug.print("\n", .{});
+            if (effective_csv) |cp| std.debug.print("  CSV:     {s}\n", .{cp});
+            if (json_path) |jp| std.debug.print("  JSON:    {s}\n", .{jp});
+        }
+        return;
+    }
+
+    if (positional_inputs.items.len == 0) fail("missing input file (see --help)", .{});
+    const in_path = positional_inputs.items[0];
 
     const t0 = std.Io.Clock.awake.now(io);
     const raw = zhyd.run.readFile(gpa, in_path) catch |err|

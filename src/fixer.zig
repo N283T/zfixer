@@ -65,6 +65,7 @@ pub const FixConfig = struct {
     use_pka: bool = true,
     optimize_hydrogens: bool = true,
     flip_asn_gln_his: bool = true,
+    opt_threads: u32 = 0, // 0 = auto; batch workers pass 1 to avoid oversubscription
     add_water_hydrogens: bool = false,
     add_solvent: bool = false,
     solvent_cfg: solvent.SolventConfig = .{},
@@ -499,7 +500,7 @@ pub fn fixBufferWithIo(
             }
             report.n_movers_optimized = @intCast(movers.len);
             if (movers.len > 0) {
-                _ = try zhyd.optimize.optimizer.optimize(allocator, movers, &out_model, .{});
+                _ = try zhyd.optimize.optimizer.optimize(allocator, movers, &out_model, .{ .n_threads = cfg.opt_threads });
             }
         }
 
@@ -541,6 +542,8 @@ fn hasMovableAtoms(work: []const WorkRes) bool {
     }
     return false;
 }
+
+var inpaint_tmp_counter = std.atomic.Value(u64).init(1);
 
 fn resolveZfoldBinary(io: std.Io, override: ?[]const u8) []const u8 {
     if (override) |p| return p;
@@ -720,8 +723,11 @@ fn inpaintLoopsWithZfold(
         }
     }
 
-    const tmp_in = "/tmp/zfixer_inpaint_in.cif";
-    const tmp_out = "/tmp/zfixer_inpaint_out.cif";
+    var in_path_buf: [96]u8 = undefined;
+    var out_path_buf: [96]u8 = undefined;
+    const seq_id_tmp = inpaint_tmp_counter.fetchAdd(1, .monotonic);
+    const tmp_in = try std.fmt.bufPrint(&in_path_buf, "/tmp/zfixer_inpaint_{d}_in.cif", .{seq_id_tmp});
+    const tmp_out = try std.fmt.bufPrint(&out_path_buf, "/tmp/zfixer_inpaint_{d}_out.cif", .{seq_id_tmp});
     defer {
         std.Io.Dir.cwd().deleteFile(io, tmp_in) catch {};
         std.Io.Dir.cwd().deleteFile(io, tmp_out) catch {};

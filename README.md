@@ -17,6 +17,7 @@ Pure-Zig, zero-Python / zero-OpenMM / zero-RDKit **PDBFixer** powered by [`zhyd`
 - **In-memory `zhyd` hydrogen placement & optimization**: adds hydrogens at target `--ph` using pKa-driven protonation states (`zhyd` empirical or `-Dpropka=true` PROPKA 3.5.1), runs `reduce`-grade Asn/Gln/His flip and OH/SH/NH3+ H-bond rotator optimization, and prunes inactive tautomeric H sentinels cleanly.
 - **Explicit periodic solvent box & physiological ion placement (`--add-solvent`)**: builds an orthorhombic periodic TIP3P water box (`0.997 g/cm³`, `--box-padding`, default `10.0 Å`) with O(N) 3D spatial-hash overlap pruning, computes exact net solute formal charge from `zhyd`'s protonation states, places neutralizing counter-ions + physiological salt (`--ionic-strength`, default `0.15 M`, `--pos-ion`/`--neg-ion`), and writes standard `CRYST1` (PDB) / `_cell` + `_symmetry` (mmCIF) records.
 - **Built-in PoseBusters validation (`--validate-poses`)**: zero-RDKit, `zchem`-powered 8-check physical/chemical validity check on all retained HETATM ligands (connectivity, bond lengths, 1,3 angles, internal clash, planar ring flatness, protein distance/clash, and 3D voxel `ShapeTversky` volume overlap).
+- **Multithreaded Batch Processing (`--batch`)**: lock-free work-stealing thread pool with Longest-Processing-Time-First (LPT) file-size scheduling across directories (`-r`/`--recursive`), file manifests (`.txt/.csv/.tsv`), or multi-file lists; supports `--out-dir`, `--out-format cif|pdb`, `--no-write`/`--validate-only` audit mode, `--skip-existing`/`--resume`, `--limit N`, `--fail-fast`, and automatic per-structure CSV + aggregate JSON summaries.
 
 ## Real-World PDB Benchmarks (Apple M5 Ultra, ReleaseFast)
 
@@ -27,6 +28,7 @@ Pure-Zig, zero-Python / zero-OpenMM / zero-RDKit **PDBFixer** powered by [`zhyd`
 | **`2F4J`** (Abl kinase + VX-680) | `--keep-heterogens ligands --add-solvent` | 13,723 res, **44,772 atoms** | `-211` het, `+2,300 H`, `+13,338 HOH`, `+54 Na⁺ / +43 Cl⁻` (`solute_q=-11, net_q=0`) | **`VX6`: `PB-valid (8/8)`**, `min_d=2.63 Å`, `vol_ov=0.00%` | **`26.3 ms`** |
 | **`4HHB`** (Hemoglobin tetramer) | Dry repair (`pH 7.4`) | 578 aa, 9,087 atoms | `-223` het, 4× `HEM` kept, `+4,529 H`, 198 movers | 4× `HEM` checked | **`41.0 ms`** |
 | **`1M17`** (EGFR kinase + Erlotinib) | **`--loop-engine zfold`** (`boltz2 bf16`) + `--add-solvent` | 21,037 res, **67,126 atoms** | `-14` altlocs, **12-aa internal loop via PATCHR++**, `+1 OXT`, `+2,637 H`, `+20,577 HOH`, `+71 Na⁺ / +64 Cl⁻` (`solute_q=-7, net_q=0`) | **`AQ4`: `PB-valid (8/8)`** (`min_d=2.70 Å`, `0` clashes) + **323/323 `C–N` bonds (`max=1.417 Å`, 0 outliers)** | **`15.0 s`** |
+| **470 real PDBs** (`ub/` + `st/` `.cif.gz`) | **`--batch`** (30 threads, LPT, full `.cif` + CSV + JSON write) | **7,862,522 atoms** (470/470 ok, 0 err) | **`887` loops (`+7,440` res)**, **`+3,814,403 H`** (pKa + flip/rotator opt) | **`2,154` ligands** PoseBusters-checked (`1,262` PB-valid) | **`5.60 s`** (**`83.9 struct/s`**, **1.40M atoms/s**) |
 
 ## Build & Usage
 
@@ -49,6 +51,13 @@ zig build -Dpropka=true -Doptimize=ReleaseFast
 
 # Mutate a residue and export clean PDB
 ./zig-out/bin/zfixer 1crn.cif.gz -o 1crn_T1V.pdb --mutate A:1:VAL --ph 7.0 --keep-heterogens none
+
+# Multithreaded batch repair + PoseBusters audit over a directory (or manifest .txt/.csv)
+./zig-out/bin/zfixer --batch ./pdb_dir --recursive --out-dir ./fixed_out \
+  --ph 7.4 --keep-heterogens ligands --validate-poses --skip-existing --json summary.json
+
+# Ultra-fast validate-only PoseBusters + repair audit (no output structure files written)
+./zig-out/bin/zfixer --batch ./docked_poses --no-write --validate-poses --summary-csv audit.csv
 ```
 
 ## License
