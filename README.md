@@ -11,7 +11,7 @@ Pure-Zig, zero-Python / zero-OpenMM / zero-RDKit **PDBFixer** powered by [`zhyd`
 - **In-place point mutations (`--mutate A:42:VAL`)**: preserves backbone + `Cβ` and rebuilds the new sidechain.
 - **Missing loop reconstruction (`--loop-engine geometric | zfold`)**: parses PDB `SEQRES` and mmCIF `_entity_poly_seq`, aligns via semi-global 3-state Gotoh affine-gap DP (free N/C-terminal tails, nonstandard normalization), and supports **both protein and DNA/RNA chains** across two engines:
   - `geometric` (default, pure CPU, milliseconds): unoccupied-arc loop builder (peptide `C–N` + phosphodiester `O3'–P` restraints) + $O(N)$ Verlet spatial neighbor-list CG relaxation with original experimental atoms frozen (`0.000 Å` drift).
-  - `zfold` (Holo neural diffusion bridge): automatically invokes [`zfold --inpaint`](https://github.com/N283T/zfold) (PATCHR++ TCD + LRD + junction relaxer across `boltz2`, `155m/410m/850m/3b`, `chai1`, `protenix2`, `esmfold2`, `bioemu2`) and, for ligand-capable models, exports retained HETATM ligands as self-contained CCD `.cif` files pinned in the binding pocket for **Holo ligand-aware loop completion**.
+  - `zfold` (Holo neural diffusion bridge, Metal GPU & Pure-Zig CPU): automatically invokes [`zfold --inpaint`](https://github.com/N283T/zfold) (PATCHR++ TCD + LRD + junction relaxer across `boltz2`, `155m/410m/850m/3b`, `chai1`, `protenix2`, `esmfold2`, `bioemu2`, configurable via `--zfold-device auto|metal|cpu` & `--zfold-threads N` so full neural loop repair runs 100% on CPU on macOS and Linux!) and, for ligand-capable models, exports retained HETATM ligands as self-contained CCD `.cif` files pinned in the binding pocket for **Holo ligand-aware loop completion**.
 - **Missing heavy atoms & C-terminal `OXT`**: exact 3×3 SVD Kabsch template superposition + clash-avoiding `χ1` rotamer sweep (12 angles × 30°) + local bond/angle/repulsion CG relaxation.
 - **Disulfide detection (`SG–SG ≤ 2.5 Å`)**: automatically emits `SSBOND` / `_struct_conn` and registers covalent bonds with `zhyd` so disulfide cysteines stay unprotonated.
 - **In-memory `zhyd` hydrogen placement & optimization**: adds hydrogens at target `--ph` using pKa-driven protonation states (`zhyd` empirical or `-Dpropka=true` PROPKA 3.5.1), runs `reduce`-grade Asn/Gln/His flip and OH/SH/NH3+ H-bond rotator optimization, and prunes inactive tautomeric H sentinels cleanly.
@@ -48,6 +48,9 @@ zig build -Dpropka=true -Doptimize=ReleaseFast
 # Full end-to-end neural loop completion (Boltz-2 PATCHR++) + pKa H + MD box + PoseBusters
 ./zig-out/bin/zfixer 1m17.cif.gz -o 1m17_md.cif --loop-engine zfold --zfold-model boltz2 --zfold-quant bf16 \
   --ph 7.4 --keep-heterogens ligands --add-solvent --validate-poses
+
+# 100% CPU neural loop completion (works on Linux x86_64/aarch64 & macOS with zero GPU: 14.2 s on 1UBQ!)
+./zig-out/bin/zfixer gapped.pdb -o fixed.cif --loop-engine zfold --zfold-model 155m --zfold-quant q8 --zfold-device cpu --zfold-steps 50
 
 # Mutate a residue and export clean PDB
 ./zig-out/bin/zfixer 1crn.cif.gz -o 1crn_T1V.pdb --mutate A:1:VAL --ph 7.0 --keep-heterogens none

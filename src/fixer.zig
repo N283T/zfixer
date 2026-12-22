@@ -58,6 +58,8 @@ pub const FixConfig = struct {
     zfold_bin: ?[]const u8 = null,
     zfold_model: []const u8 = "boltz2",
     zfold_quant: []const u8 = "bf16",
+    zfold_device: []const u8 = "auto",
+    zfold_threads: ?u32 = null,
     zfold_steps: ?u32 = null,
     add_missing_atoms: bool = true,
     add_terminal_oxt: bool = true,
@@ -906,6 +908,8 @@ fn inpaintLoopsWithZfold(
         cfg.zfold_model,
         "--quant",
         cfg.zfold_quant,
+        "--device",
+        cfg.zfold_device,
         "--sequence",
         seq_buf.items,
         "--inpaint",
@@ -915,6 +919,11 @@ fn inpaintLoopsWithZfold(
     });
     for (holo_ccd_paths.items) |hp| {
         try argv.appendSlice(allocator, &.{ "--ccd", hp });
+    }
+    var threads_buf: [16]u8 = undefined;
+    if (cfg.zfold_threads) |th| {
+        const t_str = try std.fmt.bufPrint(&threads_buf, "{d}", .{th});
+        try argv.appendSlice(allocator, &.{ "--threads", t_str });
     }
     var steps_buf: [16]u8 = undefined;
     if (cfg.zfold_steps) |st| {
@@ -927,12 +936,12 @@ fn inpaintLoopsWithZfold(
 
     if (!cfg.quiet) {
         if (holo_ccd_paths.items.len > 0) {
-            std.debug.print("  [zfold-inpaint] Invoking {s} (--model {s} --quant {s}, holo={d} ligand(s)) for neural loop completion...\n", .{
-                zfold_exe, cfg.zfold_model, cfg.zfold_quant, holo_ccd_paths.items.len,
+            std.debug.print("  [zfold-inpaint] Invoking {s} (--model {s} --quant {s} --device {s}, holo={d} ligand(s)) for neural loop completion...\n", .{
+                zfold_exe, cfg.zfold_model, cfg.zfold_quant, cfg.zfold_device, holo_ccd_paths.items.len,
             });
         } else {
-            std.debug.print("  [zfold-inpaint] Invoking {s} (--model {s} --quant {s}) for neural loop completion...\n", .{
-                zfold_exe, cfg.zfold_model, cfg.zfold_quant,
+            std.debug.print("  [zfold-inpaint] Invoking {s} (--model {s} --quant {s} --device {s}) for neural loop completion...\n", .{
+                zfold_exe, cfg.zfold_model, cfg.zfold_quant, cfg.zfold_device,
             });
         }
     }

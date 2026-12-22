@@ -35,6 +35,8 @@ const usage_text =
     \\      --zfold-bin PATH        Path to zfold executable for --loop-engine zfold (auto-detected)
     \\      --zfold-model NAME      zfold model for neural loop inpainting (default: boltz2)
     \\      --zfold-quant MODE      zfold weight quantization: none, bf16 (default), q8, q4
+    \\      --zfold-device MODE     zfold compute device: auto (default), metal, or cpu
+    \\      --zfold-threads N       zfold CPU worker threads (when --zfold-device cpu)
     \\      --zfold-steps N         Override zfold diffusion steps during neural loop inpainting
     \\      --no-missing-atoms      Skip rebuilding missing heavy atoms & terminal OXT
     \\      --no-oxt                Skip adding missing C-terminal OXT atoms
@@ -200,6 +202,11 @@ pub fn main(init: std.process.Init) !void {
             cfg.zfold_model = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--zfold-quant")) {
             cfg.zfold_quant = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--zfold-device")) {
+            cfg.zfold_device = nextVal(args, &i, a);
+        } else if (std.mem.eql(u8, a, "--zfold-threads")) {
+            const v = nextVal(args, &i, a);
+            cfg.zfold_threads = std.fmt.parseInt(u32, v, 10) catch fail("invalid --zfold-threads '{s}'", .{v});
         } else if (std.mem.eql(u8, a, "--zfold-steps")) {
             const v = nextVal(args, &i, a);
             cfg.zfold_steps = std.fmt.parseInt(u32, v, 10) catch fail("invalid --zfold-steps '{s}'", .{v});
