@@ -35,7 +35,7 @@ const usage_text =
     \\      --zfold-bin PATH        Path to zfold executable for --loop-engine zfold (auto-detected)
     \\      --zfold-model NAME      zfold model for neural loop inpainting (default: boltz2)
     \\      --zfold-quant MODE      zfold weight quantization: none, bf16 (default), q8, q4
-    \\      --zfold-device MODE     zfold compute device: auto (default), metal, or cpu
+    \\      --zfold-device MODE     zfold compute device: auto (default), metal, cuda, or cpu
     \\      --zfold-threads N       zfold CPU worker threads (when --zfold-device cpu)
     \\      --zfold-steps N         Override zfold diffusion steps during neural loop inpainting
     \\      --no-missing-atoms      Skip rebuilding missing heavy atoms & terminal OXT
