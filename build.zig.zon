@@ -5,10 +5,12 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .zhyd = .{
-            .path = "../zhyd",
+            .url = "git+https://github.com/N283T/zhyd.git#10d4d274d2c663577f2a5e3467d60f1177ff0002",
+            .hash = "zhyd-0.6.0-1dfSSTL-FwBvFHnsTXHYhLpUdkX2KvksNz0bZ_SIh3op",
         },
         .zchem = .{
-            .path = "../zchem",
+            .url = "git+https://github.com/N283T/zchem.git#af3271276704ee0327f171256e93f4f842e5fd83",
+            .hash = "zchem-0.3.0-QmKyIrjPyACnt-6fJaWoSnxYq7zIU-x2c9N2AHQzXHFW",
         },
     },
     .paths = .{

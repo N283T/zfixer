@@ -3,3 +3,5 @@ zig-out/
 *.pdb
 *.cif
 *.json
+
+zig-pkg/
