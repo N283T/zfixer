@@ -1,0 +1,20 @@
+{
+  "title": "zfixer",
+  "description": "<p>Pure-Zig biomolecular structure preparation and repair tool (PDBFixer reimplementation with altloc/nonstandard/loop repair, disulfide bonds, solvent boxes, and optional zfold loop modeling).</p>",
+  "upload_type": "software",
+  "access_right": "open",
+  "license": "MIT",
+  "creators": [
+    {
+      "name": "Nagae, Tsubasa",
+      "affiliation": "Artificial Intelligence Research Center (AIRC), National Institute of Advanced Industrial Science and Technology (AIST); Graduate School of Medical Life Science, Yokohama City University",
+      "orcid": "0009-0003-2202-8741"
+    }
+  ],
+  "keywords": [
+    "structural-biology",
+    "bioinformatics",
+    "protein-structure",
+    "zig"
+  ]
+}
