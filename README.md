@@ -34,7 +34,7 @@ Pure-Zig, zero-Python / zero-OpenMM / zero-RDKit **PDBFixer** powered by [`zhyd`
 
 ## Build & Usage
 
-Requires Zig `0.17.1` with `../zhyd` and `../zchem` checked out alongside `zfixer`. (`--loop-engine zfold` optionally invokes `../zfold/zig-out/bin/zfold` or `zfold` in `PATH`.)
+Requires Zig `0.17.1` (`build.zig.zon` fetches the pinned public [`N283T/zhyd`](https://github.com/N283T/zhyd) and [`N283T/zchem`](https://github.com/N283T/zchem) dependencies automatically; `--loop-engine zfold` optionally invokes `zfold` in `PATH`).
 
 ```bash
 zig build -Doptimize=ReleaseFast
