@@ -1,5 +1,7 @@
 # zfixer
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25595782.svg)](https://doi.org/10.5281/zenodo.25595782)
+
 Pure-Zig, zero-Python / zero-OpenMM / zero-RDKit **PDBFixer** powered by [`zhyd`](https://github.com/N283T/zhyd) (hydrogen placement, Asn/Gln/His flip & H-bond rotator optimization, pKa titration + optional PROPKA 3.5.1) and [`zchem`](https://github.com/N283T/zchem) (exact covalent/vdW radii & PoseBusters physical/chemical pose validation).
 
 ## Features
