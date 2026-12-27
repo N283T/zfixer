@@ -481,10 +481,27 @@ pub fn runBatch(allocator: Allocator, io: std.Io, cfg: BatchConfig) !BatchSummar
     if (files.len == 0) n_threads = 1 else n_threads = @min(n_threads, @as(u32, @intCast(files.len)));
     if (n_threads == 0) n_threads = 1;
 
+    // Load CCD dictionary ONCE before spawning worker threads and share read-only across all threads.
+    var owned_ccd: ?zhyd.ccd.ComponentDict = null;
+    defer if (owned_ccd) |*d| d.deinit();
+
     var worker_fix_cfg = cfg.fix_cfg;
     worker_fix_cfg.quiet = true;
-    // Prevent nested thread oversubscription inside zhyd optimizer when batch runs in parallel
-    if (n_threads > 1) worker_fix_cfg.opt_threads = 1;
+    if (worker_fix_cfg.ccd_dict == null and worker_fix_cfg.ccd_path != null and worker_fix_cfg.add_hydrogens and files.len > 0) {
+        const ccd_t0 = std.Io.Clock.awake.now(io);
+        owned_ccd = try fixer.loadCcdDict(allocator, worker_fix_cfg.ccd_path.?);
+        worker_fix_cfg.ccd_dict = &owned_ccd.?;
+        worker_fix_cfg.ccd_path = null;
+        if (!cfg.quiet) {
+            std.debug.print("  [batch] loaded CCD dictionary ({d} components) in {d:.1} ms\n", .{
+                owned_ccd.?.components.count(),
+                elapsedMs(ccd_t0, std.Io.Clock.awake.now(io)),
+            });
+        }
+    }
+    // Keep per-file zhyd optimization single-threaded in batch mode so `--threads 1` respects
+    // the thread cap and `--threads 1` vs `--threads N` produce byte-for-byte identical results.
+    worker_fix_cfg.opt_threads = 1;
 
     // LPT (Longest-Processing-Time-First) dispatch order: start largest files first
     // so giant complexes never become a single-thread straggler tail, while keeping
@@ -785,4 +802,111 @@ test "runBatch processes directory in parallel, handles bad files gracefully, an
     try std.testing.expectEqual(@as(u32, 3), sum2.n_skipped);
     try std.testing.expectEqual(@as(u32, 0), sum2.n_ok);
     try std.testing.expectEqual(@as(u32, 1), sum2.n_failed);
+}
+
+test "runBatch shares a single preloaded .zccd dictionary read-only across worker threads" {
+    const allocator = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const base_dir = "/tmp/zfixer_batch_ccd_unit_test";
+    const in_dir = "/tmp/zfixer_batch_ccd_unit_test/in";
+    const out1_dir = "/tmp/zfixer_batch_ccd_unit_test/out1";
+    const out2_dir = "/tmp/zfixer_batch_ccd_unit_test/out2";
+    const zccd_path = "/tmp/zfixer_batch_ccd_unit_test/mini.zccd";
+
+    std.Io.Dir.cwd().deleteTree(io, base_dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, base_dir) catch {};
+
+    try std.Io.Dir.cwd().createDirPath(io, in_dir);
+
+    // Compile a tiny .zccd binary cache for ethanol (EOH)
+    const mini_ccd =
+        \\data_EOH
+        \\_chem_comp.id EOH
+        \\_chem_comp.type NON-POLYMER
+        \\loop_
+        \\_chem_comp_atom.atom_id
+        \\_chem_comp_atom.type_symbol
+        \\_chem_comp_atom.charge
+        \\_chem_comp_atom.pdbx_leaving_atom_flag
+        \\C1  C 0 N
+        \\C2  C 0 N
+        \\O   O 0 N
+        \\H11 H 0 N
+        \\H12 H 0 N
+        \\H13 H 0 N
+        \\H21 H 0 N
+        \\H22 H 0 N
+        \\HO  H 0 N
+        \\loop_
+        \\_chem_comp_bond.atom_id_1
+        \\_chem_comp_bond.atom_id_2
+        \\_chem_comp_bond.value_order
+        \\_chem_comp_bond.pdbx_aromatic_flag
+        \\C1 C2  SING N
+        \\C2 O   SING N
+        \\C1 H11 SING N
+        \\C1 H12 SING N
+        \\C1 H13 SING N
+        \\C2 H21 SING N
+        \\C2 H22 SING N
+        \\O  HO  SING N
+        \\
+    ;
+    var ccd_dict = try zhyd.ccd.parseComponentDict(allocator, mini_ccd);
+    defer ccd_dict.deinit();
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, zccd_path, .{});
+        defer f.close(io);
+        var buf: [4096]u8 = undefined;
+        var fw = f.writerStreaming(io, &buf);
+        try zhyd.ccd_binary.writeDict(&fw.interface, &ccd_dict);
+        try fw.interface.flush();
+    }
+
+    const holo_pdb =
+        \\ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 10.00           N
+        \\ATOM      2  CA  ALA A   1       1.458   0.000   0.000  1.00 10.00           C
+        \\ATOM      3  C   ALA A   1       2.009   1.420   0.000  1.00 10.00           C
+        \\ATOM      4  O   ALA A   1       1.251   2.390   0.000  1.00 10.00           O
+        \\ATOM      5  CB  ALA A   1       1.986  -0.771  -1.209  1.00 10.00           C
+        \\HETATM    6  C1  EOH B 101      10.000   0.000   0.000  1.00 15.00           C
+        \\HETATM    7  C2  EOH B 101      11.520   0.000   0.000  1.00 15.00           C
+        \\HETATM    8  O   EOH B 101      12.010   1.340   0.000  1.00 15.00           O
+        \\END
+        \\
+    ;
+    for ([_][]const u8{ "h1.pdb", "h2.pdb", "h3.pdb", "h4.pdb" }) |name| {
+        const p = try std.fs.path.join(allocator, &.{ in_dir, name });
+        defer allocator.free(p);
+        const f = try std.Io.Dir.cwd().createFile(io, p, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, holo_pdb);
+    }
+
+    const inputs = [_][]const u8{in_dir};
+    var sum1 = try runBatch(allocator, io, .{
+        .inputs = &inputs,
+        .out_dir = out1_dir,
+        .out_format = .cif,
+        .n_threads = 1,
+        .quiet = true,
+        .fix_cfg = .{ .ph = 7.4, .ccd_path = zccd_path },
+    });
+    defer sum1.deinit();
+
+    var sum2 = try runBatch(allocator, io, .{
+        .inputs = &inputs,
+        .out_dir = out2_dir,
+        .out_format = .cif,
+        .n_threads = 2,
+        .quiet = true,
+        .fix_cfg = .{ .ph = 7.4, .ccd_path = zccd_path },
+    });
+    defer sum2.deinit();
+
+    try std.testing.expectEqual(@as(u32, 4), sum1.n_ok);
+    try std.testing.expectEqual(@as(u32, 4), sum2.n_ok);
+    try std.testing.expectEqual(sum1.total_hydrogens, sum2.total_hydrogens);
+    try std.testing.expectEqual(@as(u64, 4 * (7 + 6)), sum1.total_hydrogens);
 }

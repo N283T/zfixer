@@ -64,6 +64,8 @@ pub const FixConfig = struct {
     add_missing_atoms: bool = true,
     add_terminal_oxt: bool = true,
     add_hydrogens: bool = true,
+    ccd_path: ?[]const u8 = null,
+    ccd_dict: ?*const zhyd.ccd.ComponentDict = null, // preloaded read-only CCD dict (caller owns lifetime)
     ph: f32 = 7.0,
     use_pka: bool = true,
     optimize_hydrogens: bool = true,
@@ -91,6 +93,7 @@ pub const FixReport = struct {
     n_oxt_added: u32 = 0,
     n_disulfides: u32 = 0,
     n_hydrogens_added: u32 = 0,
+    n_distance_derived: u32 = 0,
     n_movers_optimized: u32 = 0,
     solvent: solvent.SolventReport = .{},
     n_final_chains: u32 = 0,
@@ -189,6 +192,14 @@ pub const FixResult = struct {
     report: FixReport,
 };
 
+/// Load a Chemical Component Dictionary from a `.zccd` binary cache, `.cif`, or `.cif.gz` file.
+/// Caller owns the returned `ComponentDict` and must call `.deinit()`.
+pub fn loadCcdDict(allocator: Allocator, path: []const u8) !zhyd.ccd.ComponentDict {
+    const raw = try zhyd.run.readFile(allocator, path);
+    defer allocator.free(raw);
+    return zhyd.ccd_binary.loadDict(allocator, raw);
+}
+
 /// Run the full PDBFixer + zhyd + PoseBusters pipeline on raw PDB or mmCIF text.
 /// Returns the repaired `zhyd.model.Model` and detailed `FixReport`.
 pub fn fixBuffer(
@@ -214,6 +225,8 @@ pub fn fixBufferWithIo(
     // 1. Parse structure + SEQRES/MODRES metadata using zhyd's battle-tested parsers
     var parsed_model: zhyd.model.Model = undefined;
     var meta: seqres.FileMetadata = undefined;
+    var inline_dict: ?zhyd.ccd.ComponentDict = null;
+    defer if (inline_dict) |*d| d.deinit();
     if (is_pdb) {
         var pr = try zhyd.pdb.parseAll(allocator, raw, .{ .specific = cfg.model_num });
         defer {
@@ -231,6 +244,7 @@ pub fn fixBufferWithIo(
         if (doc.blocks.items.len == 0) return error.EmptyCifFile;
         const blk = &doc.blocks.items[0];
         meta = try seqres.parseCifMetadata(allocator, blk);
+        inline_dict = try zhyd.mmcif.parseInlineComponents(allocator, blk);
         var entries = try zhyd.mmcif.parseModelsFromBlock(allocator, blk, .{ .specific = cfg.model_num });
         defer entries.deinit(allocator);
         if (entries.items.len == 0) return error.NoModelFound;
@@ -547,6 +561,20 @@ pub fn fixBufferWithIo(
 
     // 9. Add & optimize hydrogens at target pH directly via `zhyd` (in-memory!)
     if (cfg.add_hydrogens) {
+        var owned_ccd: ?zhyd.ccd.ComponentDict = null;
+        defer if (owned_ccd) |*d| d.deinit();
+        const ccd_ptr: ?*const zhyd.ccd.ComponentDict = if (cfg.ccd_dict) |d|
+            d
+        else if (cfg.ccd_path) |path| blk: {
+            owned_ccd = try loadCcdDict(allocator, path);
+            break :blk &owned_ccd.?;
+        } else null;
+        const inline_ptr: ?*const zhyd.ccd.ComponentDict = if (inline_dict) |*d| d else null;
+
+        if (ccd_ptr != null or inline_ptr != null) {
+            zhyd.mmcif.flagLeavingAtoms(&out_model, inline_ptr, ccd_ptr);
+        }
+
         var ph_overrides: ?zhyd.place.ProtonationOverrides = null;
         defer if (ph_overrides) |*ov| ov.deinit();
 
@@ -562,19 +590,20 @@ pub fn fixBufferWithIo(
         const ov_ptr: ?*const zhyd.place.ProtonationOverrides = if (ph_overrides) |*ov| ov else null;
         zhyd.place.applyChemistryWithConfig(&out_model, .{ .protonation = ov_ptr });
 
-        const place_res = try zhyd.place.addHydrogensWithConfig(&out_model, null, null, .{
+        const place_res = try zhyd.place.addHydrogensWithConfig(&out_model, ccd_ptr, inline_ptr, .{
             .water = .{ .enabled = cfg.add_water_hydrogens },
             .protonation = ov_ptr,
         });
         report.n_hydrogens_added = place_res.n_placed;
+        report.n_distance_derived = place_res.n_distance_derived;
 
         if (cfg.optimize_hydrogens) {
             const gen = try zhyd.optimize.generateMovers(
                 allocator,
                 &out_model,
                 !cfg.flip_asn_gln_his,
-                null,
-                null,
+                ccd_ptr,
+                inline_ptr,
                 ov_ptr,
                 .neutron,
             );
@@ -2010,4 +2039,145 @@ test "fixBuffer rebuilds missing internal DNA nucleotide loop with valid phospho
     try std.testing.expectEqualStrings("DG", res.model.residues.items[1].compIdSlice());
     try std.testing.expect(res.model.findAtomInResidue(res.model.residues.items[1], "P") != null);
     try std.testing.expect(res.model.findAtomInResidue(res.model.residues.items[1], "O3'") != null);
+}
+
+test "fixBuffer places CCD-backed ligand hydrogens alongside protein hydrogens (ccd_dict vs null)" {
+    const allocator = std.testing.allocator;
+
+    // Minimal protein residue (ALA) + small-molecule ligand (EOH, ethanol: C2H6O -> 6 H)
+    // plus an acetic-acid ligand (ACY: CH3COOH -> deprotonated CH3COO- -> 3 H via CCD).
+    const holo_pdb =
+        \\ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 10.00           N
+        \\ATOM      2  CA  ALA A   1       1.458   0.000   0.000  1.00 10.00           C
+        \\ATOM      3  C   ALA A   1       2.009   1.420   0.000  1.00 10.00           C
+        \\ATOM      4  O   ALA A   1       1.251   2.390   0.000  1.00 10.00           O
+        \\ATOM      5  CB  ALA A   1       1.986  -0.771  -1.209  1.00 10.00           C
+        \\HETATM    6  C1  EOH B 101      10.000   0.000   0.000  1.00 15.00           C
+        \\HETATM    7  C2  EOH B 101      11.520   0.000   0.000  1.00 15.00           C
+        \\HETATM    8  O   EOH B 101      12.010   1.340   0.000  1.00 15.00           O
+        \\HETATM    9  CH3 ACY B 102      20.000   0.000   0.000  1.00 15.00           C
+        \\HETATM   10  C   ACY B 102      21.500   0.000   0.000  1.00 15.00           C
+        \\HETATM   11  O   ACY B 102      22.120   1.090   0.000  1.00 15.00           O
+        \\HETATM   12  OXT ACY B 102      22.120  -1.090   0.000  1.00 15.00           O
+        \\END
+        \\
+    ;
+
+    const mini_ccd =
+        \\data_EOH
+        \\_chem_comp.id EOH
+        \\_chem_comp.type NON-POLYMER
+        \\loop_
+        \\_chem_comp_atom.atom_id
+        \\_chem_comp_atom.type_symbol
+        \\_chem_comp_atom.charge
+        \\_chem_comp_atom.pdbx_leaving_atom_flag
+        \\C1  C 0 N
+        \\C2  C 0 N
+        \\O   O 0 N
+        \\H11 H 0 N
+        \\H12 H 0 N
+        \\H13 H 0 N
+        \\H21 H 0 N
+        \\H22 H 0 N
+        \\HO  H 0 N
+        \\loop_
+        \\_chem_comp_bond.atom_id_1
+        \\_chem_comp_bond.atom_id_2
+        \\_chem_comp_bond.value_order
+        \\_chem_comp_bond.pdbx_aromatic_flag
+        \\C1 C2  SING N
+        \\C2 O   SING N
+        \\C1 H11 SING N
+        \\C1 H12 SING N
+        \\C1 H13 SING N
+        \\C2 H21 SING N
+        \\C2 H22 SING N
+        \\O  HO  SING N
+        \\data_ACY
+        \\_chem_comp.id ACY
+        \\_chem_comp.type NON-POLYMER
+        \\loop_
+        \\_chem_comp_atom.atom_id
+        \\_chem_comp_atom.type_symbol
+        \\_chem_comp_atom.charge
+        \\_chem_comp_atom.pdbx_leaving_atom_flag
+        \\C   C 0 N
+        \\O   O 0 N
+        \\OXT O 0 N
+        \\CH3 C 0 N
+        \\H1  H 0 N
+        \\H2  H 0 N
+        \\H3  H 0 N
+        \\HXT H 0 N
+        \\loop_
+        \\_chem_comp_bond.atom_id_1
+        \\_chem_comp_bond.atom_id_2
+        \\_chem_comp_bond.value_order
+        \\_chem_comp_bond.pdbx_aromatic_flag
+        \\C   O   DOUB N
+        \\C   OXT SING N
+        \\C   CH3 SING N
+        \\CH3 H1  SING N
+        \\CH3 H2  SING N
+        \\CH3 H3  SING N
+        \\OXT HXT SING N
+        \\
+    ;
+
+    var ccd_dict = try zhyd.ccd.parseComponentDict(allocator, mini_ccd);
+    defer ccd_dict.deinit();
+
+    // 1. With CCD dictionary supplied: exact CCD ligand H placement (zero distance-derived fallback)
+    var with_ccd = try fixBuffer(allocator, holo_pdb, true, .{
+        .ccd_dict = &ccd_dict,
+        .ph = 7.4,
+    });
+    defer with_ccd.model.deinit();
+    defer with_ccd.report.deinit();
+
+    try std.testing.expectEqual(@as(u32, 0), with_ccd.report.n_distance_derived);
+
+    var ala_h: u32 = 0;
+    var eoh_h: u32 = 0;
+    var acy_h: u32 = 0;
+    var saw_eoh_ho = false;
+    var saw_acy_h1 = false;
+    for (with_ccd.model.atoms.items) |a| {
+        if (!a.is_hydrogen) continue;
+        const comp = with_ccd.model.residues.items[a.residue_idx].compIdSlice();
+        if (std.mem.eql(u8, comp, "ALA")) ala_h += 1;
+        if (std.mem.eql(u8, comp, "EOH")) {
+            eoh_h += 1;
+            if (std.mem.eql(u8, a.nameSlice(), "HO")) saw_eoh_ho = true;
+        }
+        if (std.mem.eql(u8, comp, "ACY")) {
+            acy_h += 1;
+            if (std.mem.eql(u8, a.nameSlice(), "H1")) saw_acy_h1 = true;
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 7), ala_h); // N-term NH3+(3) + HA(1) + CB CH3(3) = 7 H
+    try std.testing.expectEqual(@as(u32, 6), eoh_h); // EOH = C2H6O -> 6 H
+    try std.testing.expectEqual(@as(u32, 3), acy_h); // ACY carboxylate deprotonated -> 3 H (CH3 only)
+    try std.testing.expect(saw_eoh_ho);
+    try std.testing.expect(saw_acy_h1);
+
+    // Ensure writer & solvent handle ligand hydrogens cleanly
+    var cif_buf: std.Io.Writer.Allocating = .init(allocator);
+    defer cif_buf.deinit();
+    try writer.writeCif(&cif_buf.writer, &with_ccd.model, with_ccd.report.disulfides, .{});
+    try std.testing.expect(std.mem.indexOf(u8, cif_buf.written(), "HO") != null);
+
+    const q = solvent.estimateSoluteCharge(&with_ccd.model);
+    try std.testing.expectEqual(@as(i32, 0), q); // Zwitterionic ALA (+1 -1 = 0)
+
+    // 2. Without CCD dictionary (null): falls back to distance-based inference for both ligands
+    var without_ccd = try fixBuffer(allocator, holo_pdb, true, .{
+        .ccd_dict = null,
+        .ph = 7.4,
+    });
+    defer without_ccd.model.deinit();
+    defer without_ccd.report.deinit();
+
+    try std.testing.expectEqual(@as(u32, 2), without_ccd.report.n_distance_derived);
 }

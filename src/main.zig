@@ -41,6 +41,7 @@ const usage_text =
     \\      --no-missing-atoms      Skip rebuilding missing heavy atoms & terminal OXT
     \\      --no-oxt                Skip adding missing C-terminal OXT atoms
     \\      --no-hydrogens          Skip adding hydrogens via zhyd
+    \\      --ccd PATH              CCD dictionary (.zccd, .cif, or .cif.gz) for ligand H placement
     \\      --ph FLOAT              Target pH for pKa-driven protonation states (default: 7.0)
     \\      --no-pka                Use static canonical protonation states instead of pKa prediction
     \\      --no-opt                Skip zhyd H-bond rotator / Asn-Gln-His flip optimization
@@ -229,6 +230,8 @@ pub fn main(init: std.process.Init) !void {
             cfg.add_terminal_oxt = false;
         } else if (std.mem.eql(u8, a, "--no-hydrogens")) {
             cfg.add_hydrogens = false;
+        } else if (std.mem.eql(u8, a, "--ccd")) {
+            cfg.ccd_path = nextVal(args, &i, a);
         } else if (std.mem.eql(u8, a, "--ph")) {
             const v = nextVal(args, &i, a);
             cfg.ph = std.fmt.parseFloat(f32, v) catch fail("invalid --ph '{s}'", .{v});
@@ -357,6 +360,20 @@ pub fn main(init: std.process.Init) !void {
     if (positional_inputs.items.len == 0) fail("missing input file (see --help)", .{});
     const in_path = positional_inputs.items[0];
 
+    var owned_ccd: ?zhyd.ccd.ComponentDict = null;
+    defer if (owned_ccd) |*d| d.deinit();
+    var ccd_load_ms: f64 = 0.0;
+    if (cfg.ccd_path) |ccd_path| {
+        if (cfg.add_hydrogens) {
+            const ccd_t0 = std.Io.Clock.awake.now(io);
+            owned_ccd = zfixer.fixer.loadCcdDict(gpa, ccd_path) catch |err|
+                fail("load CCD '{s}': {s}", .{ ccd_path, @errorName(err) });
+            ccd_load_ms = elapsedMs(ccd_t0, std.Io.Clock.awake.now(io));
+            cfg.ccd_dict = &owned_ccd.?;
+            cfg.ccd_path = null;
+        }
+    }
+
     const t0 = std.Io.Clock.awake.now(io);
     const raw = zhyd.run.readFile(gpa, in_path) catch |err|
         fail("read '{s}': {s}", .{ in_path, @errorName(err) });
@@ -387,6 +404,11 @@ pub fn main(init: std.process.Init) !void {
             r.n_oxt_added,
             r.n_disulfides,
         });
+        if (owned_ccd) |*d| {
+            std.debug.print("  CCD:     {d} components loaded in {d:.1} ms\n", .{
+                d.components.count(), ccd_load_ms,
+            });
+        }
         std.debug.print("  zhyd:    +{d} hydrogens (pH={d:.1}, pKa={any}, movers_opt={d}) | Output: {d} chains, {d} residues, {d} atoms\n", .{
             r.n_hydrogens_added, cfg.ph, cfg.use_pka, r.n_movers_optimized, r.n_final_chains, r.n_final_residues, r.n_final_atoms,
         });
